@@ -418,18 +418,24 @@ struct TrackBLogDocumentView<Options: View, Empty: View>: View {
             // in the middle of its longest line. Reading starts at the left margin.
             .defaultScrollAnchor(wrapsLines ? .bottom : .bottomLeading)
             .background(Color(nsColor: .textBackgroundColor))
-            .onScrollGeometryChange(for: Double.self) { geometry in
+            .onScrollGeometryChange(for: TrackBTailTracker.Position.self) { geometry in
                 let contentBottom = geometry.contentSize.height + geometry.contentInsets.bottom
-                return max(0, contentBottom - geometry.contentOffset.y - geometry.containerSize.height)
-            } action: { _, distance in
-                store.tail.observe(distanceFromBottom: distance)
+                return TrackBTailTracker.Position(
+                    offset: geometry.contentOffset.y,
+                    end: contentBottom - geometry.containerSize.height)
+            } action: { old, new in
+                if store.tail.needsTailCorrection(from: old, to: new) {
+                    proxy.scrollTo(bottomAnchor, anchor: wrapsLines ? .bottom : .bottomLeading)
+                }
             }
             .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { _, height in
                 if abs(height - viewportHeight) > 0.5 { viewportHeight = height }
             }
-            .onChange(of: store.visibleLines.count) { _, _ in
-                guard store.tail.shouldAutoScroll else { return }
-                proxy.scrollTo(bottomAnchor, anchor: .bottom)
+            // A preloaded transcript may never change count, and a full ring
+            // can evict as many rows as a batch adds. Observe the newest line instead.
+            .onChange(of: store.lastVisibleID, initial: true) { _, newest in
+                guard newest != nil, store.tail.shouldAutoScroll else { return }
+                proxy.scrollTo(bottomAnchor, anchor: wrapsLines ? .bottom : .bottomLeading)
             }
             .onChange(of: scrollRequest) { _, request in
                 guard let request else { return }

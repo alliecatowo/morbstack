@@ -141,6 +141,17 @@ final class TrackBAnsiTests: XCTestCase {
 
 final class TrackBRingBufferTests: XCTestCase {
 
+    func testNewestIdentityChangesEvenWhenTrimPreservesCount() {
+        var ring = TrackBRingBuffer<Int>(capacity: 8)
+        ring.append(contentsOf: 0..<8)
+        let oldCount = ring.count
+        let oldNewest = ring.last
+        ring.append(contentsOf: 8..<10)
+        XCTAssertEqual(ring.count, oldCount)
+        XCTAssertNotEqual(ring.last, oldNewest)
+        XCTAssertEqual(ring.last, 9)
+    }
+
     func testHoldsUpToCapacityWithoutDropping() {
         var ring = TrackBRingBuffer<Int>(capacity: 10)
         XCTAssertTrue(ring.isEmpty)
@@ -197,6 +208,31 @@ final class TrackBRingBufferTests: XCTestCase {
 // MARK: - Follow / stick-to-bottom
 
 final class TrackBTailTrackerTests: XCTestCase {
+
+    func testFirstBufferAndGrowingLazyRowsKeepFollowing() {
+        var tail = TrackBTailTracker()
+        XCTAssertTrue(tail.needsTailCorrection(
+            from: .init(offset: 0, end: 0), to: .init(offset: 0, end: 800)))
+        XCTAssertTrue(tail.needsTailCorrection(
+            from: .init(offset: 0, end: 800), to: .init(offset: 800, end: 920)))
+        XCTAssertTrue(tail.shouldAutoScroll)
+        XCTAssertFalse(tail.needsTailCorrection(
+            from: .init(offset: 800, end: 920), to: .init(offset: 920, end: 920)))
+    }
+
+    func testReadingHistoryWinsEvenWhenNewLinesArrive() {
+        var tail = TrackBTailTracker()
+        XCTAssertFalse(tail.needsTailCorrection(
+            from: .init(offset: 800, end: 800), to: .init(offset: 600, end: 900)))
+        XCTAssertFalse(tail.needsTailCorrection(
+            from: .init(offset: 600, end: 900), to: .init(offset: 600, end: 1200)))
+        XCTAssertTrue(tail.showsJumpToBottom)
+        tail.jumpToBottom()
+        tail.setFollow(false)
+        XCTAssertFalse(tail.needsTailCorrection(
+            from: .init(offset: 1200, end: 1200), to: .init(offset: 1200, end: 1400)))
+        XCTAssertFalse(tail.shouldAutoScroll)
+    }
 
     func testFollowsByDefault() {
         let tail = TrackBTailTracker()

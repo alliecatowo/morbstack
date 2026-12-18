@@ -127,6 +127,25 @@ struct TrackBTailTracker: Equatable, Sendable {
         isPinned = distanceFromBottom <= stickThreshold
     }
 
+    struct Position: Equatable {
+        var offset: Double
+        var end: Double
+    }
+
+    /// A growing document can move the bottom away from a stationary viewport.
+    /// Keep following in that case, but respect an actual scroll into history.
+    mutating func needsTailCorrection(from old: Position, to new: Position) -> Bool {
+        guard new.end.isFinite, new.offset.isFinite else { return false }
+        let distance = new.end - new.offset
+        if shouldAutoScroll, new.end > old.end, new.offset >= old.offset,
+            distance > stickThreshold
+        {
+            return true
+        }
+        observe(distanceFromBottom: distance)
+        return false
+    }
+
     /// The user asked to go back to the newest output.
     mutating func jumpToBottom() {
         isPinned = true
