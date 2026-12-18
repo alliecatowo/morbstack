@@ -185,6 +185,11 @@ public enum MorbSetupVerification {
                 name: "PATH",
                 status: .warning,
                 detail: "\(profile) has a hand-edited Morbstack block; it was preserved for review.")
+        case (.some(.unreadableProfile(let profile)), _), (nil, .unreadableProfile(let profile)):
+            return Check(
+                name: "PATH",
+                status: .warning,
+                detail: "\(profile) could not be read as UTF-8 text; it was left unchanged and Morbstack’s PATH block was not added.")
         case (nil, .profileAlreadyManaged(let profile)):
             return Check(
                 name: "PATH",

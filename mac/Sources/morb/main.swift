@@ -1266,6 +1266,11 @@ case "install-cli":
             out("  PATH: not changed; this shell is not one Morbstack can configure safely.")
         case .malformedExistingBlock(let profile):
             out("  PATH: not changed; \(profile) has a hand-edited Morbstack marker block.")
+        case .unreadableProfile(let profile):
+            out("  PATH: not changed; \(profile) exists but could not be read as UTF-8 text.")
+            if let guidance = installPlan.pathRegistration.guidance {
+                out("        \(guidance)")
+            }
         }
         out("")
         switch installPlan.contextRegistration {
@@ -1352,6 +1357,8 @@ case "install-cli":
         case .skippedForHomeOverride: out("[--] PATH not persisted because MORBSTACK_HOME is overridden")
         case .unsupportedShell: out("[--] PATH not changed for this shell")
         case .malformedExistingBlock(let profile): out("[--] PATH not changed; inspect \(profile)")
+        case .unreadableProfile(let profile):
+            out("[--] PATH not changed; \(profile) could not be read as UTF-8 text and was left intact")
         }
         switch result.directSocket.state {
         case .correct:
