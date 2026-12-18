@@ -146,18 +146,10 @@ jobs:
       - name: Build the test target
         run: swift build --package-path mac --build-tests
 
-      # The same class of hole on the Rust side, and a worse one: ~85
-      # `#[cfg(target_os = "linux")]` gates across 19 of 22 files mean a macOS
-      # `cargo build`/`cargo test` never type-checks the code that actually runs
-      # inside the VM. The live-share transport shipped with 13 errors for the
-      # real target while the host suite reported 217 passing tests. `cargo
-      # check` needs the target's std but no cross-linker, so this costs seconds
-      # and does not require the full musl toolchain the guest-image job installs.
-      - name: Add the guest Rust target
-        run: rustup target add aarch64-unknown-linux-musl
-
-      - name: Check the guest's Linux-only code
-        run: cargo check --manifest-path guest/morbinit/Cargo.toml --target aarch64-unknown-linux-musl --all-targets
+      # The Ubuntu lint runner cannot see macOS-only Rust branches.
+      # Reuse the host build rather than starting a second Apple runner.
+      - name: Clippy for the macOS host
+        run: cd guest/morbinit && mise x -- cargo clippy --all-targets -- -D warnings
 
       # Runs BOTH suites and fails if either did. Not `... | tail`: a pipeline
       # reports the exit status of its last command, which would mask a failing
@@ -174,7 +166,7 @@ jobs:
   # rather than inventing default rules this project hasn't agreed to.
   # ---------------------------------------------------------------------
   lint:
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
@@ -206,12 +198,20 @@ jobs:
       - name: Cargo clippy
         run: cd guest/morbinit && mise x -- cargo clippy --all-targets -- -D warnings
 
-      # ShellCheck ships preinstalled on GitHub's macOS runner images; the
-      # fallback install only matters if that ever changes, and keeps
-      # this step runnable rather than aspirational either way.
+      # Keep the real guest target checked too. It differs from both
+      # macOS and the x86_64 Linux runner and needs no cross-linker.
+      - name: Add the guest Rust target
+        run: rustup target add aarch64-unknown-linux-musl
+
+      - name: Check the guest's Linux-only code
+        run: cargo check --manifest-path guest/morbinit/Cargo.toml --target aarch64-unknown-linux-musl --all-targets
+
       - name: ShellCheck
         run: |
-          command -v shellcheck >/dev/null 2>&1 || brew install shellcheck
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
           shellcheck scripts/*.sh scripts/git-hooks/pre-commit
           shellcheck --shell=bash mise-tasks/*
 
