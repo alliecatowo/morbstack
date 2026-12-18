@@ -678,7 +678,8 @@ public enum K8s {
         public let backupPath: String?
         /// Whether a previous `morbstack` entry was replaced rather than added.
         public let replacedExisting: Bool
-        /// Whether `current-context` was switched to `morbstack`.
+        /// Whether this merge left `current-context` set to `morbstack`: an explicit
+        /// switch, or a missing/empty file that now holds Morbstack's own config.
         public let switchedContext: Bool
     }
 
@@ -697,7 +698,10 @@ public enum K8s {
     ///   and their formatting.
     /// * `current-context` is switched to `morbstack` only when `switchContext` is
     ///   set. Enabling a local cluster must not silently retarget a `kubectl` that
-    ///   was pointing at production.
+    ///   was pointing at production. A blank `existing` has no selection to protect,
+    ///   so it becomes `morbstackConfig` verbatim, keeping that config's own
+    ///   `current-context`; ``mergeSwitchedContext(existing:merged:switchContext:)``
+    ///   reports that truthfully.
     ///
     /// Returns the merged text and whether an existing entry was replaced.
     public static func mergeKubeconfig(
@@ -706,7 +710,7 @@ public enum K8s {
         // An empty or whitespace-only existing config means there is nothing to
         // preserve, and emitting our own file as-is is both simpler and produces a
         // cleaner result than splicing into an empty skeleton.
-        guard !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !isBlankKubeconfig(existing) else {
             return (morbstackConfig, false)
         }
 
@@ -721,6 +725,24 @@ public enum K8s {
             merged.setCurrentContext(contextName)
         }
         return (merged.rendered(), hadOurs)
+    }
+
+    /// Whether `text` holds no kubeconfig at all (missing, zero-byte or whitespace).
+    static func isBlankKubeconfig(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// What `MergeOutcome.switchedContext` must report for a merge of `existing`
+    /// that produced `merged`: whether the merge itself made `morbstack` current.
+    ///
+    /// True on an explicit switch. Also true when `existing` was blank, because
+    /// the result is then Morbstack's own config, which already selects
+    /// `morbstack` so a brand-new kubeconfig works with `kubectl` as-is. A
+    /// non-blank `existing` never has its selection changed implicitly, so it is
+    /// never reported as switched without a request.
+    static func mergeSwitchedContext(existing: String, merged: String, switchContext: Bool) -> Bool {
+        guard switchContext || isBlankKubeconfig(existing) else { return false }
+        return KubeconfigDocument(text: merged).currentContext == contextName
     }
 
     /// Writes `text` to `~/.kube/config`, backing up whatever was there first.
@@ -1028,6 +1050,16 @@ struct KubeconfigDocument {
                 lines.append(contentsOf: incoming)
             }
         }
+    }
+
+    /// The top-level `current-context` value, unquoted, or `nil` when absent or empty.
+    var currentContext: String? {
+        guard let line = lines.first(where: { $0.hasPrefix("current-context:") }) else { return nil }
+        var value = line.dropFirst("current-context:".count).trimmingCharacters(in: .whitespaces)
+        if value.count >= 2, let first = value.first, first == value.last, first == "\"" || first == "'" {
+            value = String(value.dropFirst().dropLast())
+        }
+        return value.isEmpty ? nil : value
     }
 
     /// Point `current-context` at `name`, adding the key if it is absent.
