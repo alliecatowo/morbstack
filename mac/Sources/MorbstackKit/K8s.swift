@@ -745,6 +745,28 @@ public enum K8s {
         return KubeconfigDocument(text: merged).currentContext == contextName
     }
 
+    /// Stage credentials privately in the destination directory. A backup must
+    /// never overwrite an earlier snapshot, even if another merge races us.
+    private static func writePrivateConfig(_ bytes: Data, to url: URL, replace: Bool) throws {
+        let staging = url.deletingLastPathComponent()
+            .appendingPathComponent(".morbstack-\(UUID().uuidString)")
+        let fd = Darwin.open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var published = false
+        defer {
+            Darwin.close(fd)
+            if !published { Darwin.unlink(staging.path) }
+        }
+        guard POSIXSocketSupport.writeAll(fd, bytes), Darwin.fchmod(fd, 0o600) == 0,
+            Darwin.fsync(fd) == 0
+        else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let flags = replace ? UInt32(0) : UInt32(RENAME_EXCL)
+        guard renamex_np(staging.path, url.path, flags) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        published = true
+    }
+
     /// Writes `text` to `~/.kube/config`, backing up whatever was there first.
     ///
     /// The backup is unconditional and timestamped, and its path is returned so the
@@ -760,8 +782,18 @@ public enum K8s {
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: NSNumber(value: Int16(0o700))])
 
+        // Resolve the file, not just its parent. An atomic write to the
+        // original URL would replace the link itself. Keep the backup beside
+        // the user-facing path and snapshot bytes rather than copying a link.
+        let destination = url.resolvingSymlinksInPath()
+        // Revalidate the backup input even for direct callers. A plain
+        // Data(contentsOf:) can hang on a FIFO swapped in since the merge.
+        let original = try K8sManager.readMergeInput(at: url)
+        guard destination == url.resolvingSymlinksInPath() else {
+            throw MorbError.io("The kubeconfig link changed during merge. Retry the merge.")
+        }
         var backupPath: String?
-        if fm.fileExists(atPath: url.path) {
+        if let original {
             let stamp = ISO8601DateFormatter()
             stamp.formatOptions = [.withYear, .withMonth, .withDay, .withTime]
             let suffix = stamp.string(from: now)
@@ -776,13 +808,11 @@ public enum K8s {
             // Copy rather than move: if the write below fails, the original must
             // still be exactly where kubectl expects it. Never replace an earlier
             // backup: two explicit merges can legitimately happen in one second.
-            try fm.copyItem(at: url, to: backup)
+            try writePrivateConfig(Data(original.utf8), to: backup, replace: false)
             backupPath = backup.path
         }
 
-        try Data(text.utf8).write(to: url, options: .atomic)
-        // kubeconfigs hold credentials; 0600 regardless of what was there before.
-        try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: url.path)
+        try writePrivateConfig(Data(text.utf8), to: destination, replace: backupPath != nil)
 
         return MergeOutcome(
             path: url.path, backupPath: backupPath, replacedExisting: replacedExisting,

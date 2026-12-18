@@ -705,6 +705,43 @@ final class K8sRuntimeTests: XCTestCase {
             try FileManager.default.destinationOfSymbolicLink(atPath: target.path), socketURL.path)
     }
 
+    func testDirectMergeWriterRejectsLinkToFIFOWithoutBackup() throws {
+        let target = try fixtureKubeconfigTarget()
+        let fifo = scratch.appendingPathComponent("fifo")
+        makeDisposableFIFO(at: fifo)
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: target.path, withDestinationPath: fifo.path)
+        XCTAssertThrowsError(try K8s.writeMergedKubeconfig(
+            "new", to: target, replacedExisting: false, switchedContext: false))
+        XCTAssertEqual(fileType(at: target), mode_t(S_IFLNK))
+        XCTAssertEqual(fileType(at: fifo), mode_t(S_IFIFO))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: target.deletingLastPathComponent().path), ["config"])
+    }
+
+    func testMergeKeepsRelativeSymlinkAndBacksUpOriginalBytes() throws {
+        let target = try fixtureKubeconfigTarget()
+        let real = scratch.appendingPathComponent("real-config")
+        let original = Data(fixtureMultiContext.utf8)
+        try original.write(to: real)
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: target.path, withDestinationPath: "../real-config")
+
+        let outcome = try K8sManager.mergeIntoKubeconfig(
+            at: target, morbstackConfig: fixtureMorbstackConfig, switchContext: false)
+        XCTAssertEqual(outcome.path, target.path)
+        XCTAssertEqual(fileType(at: target), mode_t(S_IFLNK))
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: target.path), "../real-config")
+        let merged = try String(contentsOf: real, encoding: .utf8)
+        XCTAssertTrue(merged.contains(K8s.contextName))
+        XCTAssertEqual(KubeconfigDocument(text: merged).currentContext, "production")
+        XCTAssertEqual(try mode(of: real), 0o600)
+        let backup = URL(fileURLWithPath: try XCTUnwrap(outcome.backupPath))
+        XCTAssertTrue(backup.path.hasPrefix(target.path + ".morbstack-backup-"))
+        XCTAssertEqual(fileType(at: backup), mode_t(S_IFREG))
+        XCTAssertEqual(try mode(of: backup), 0o600)
+        XCTAssertEqual(try Data(contentsOf: backup), original)
+    }
+
     func testSymlinkToValidKubeconfigIsReadAsMergeInput() throws {
         let target = try fixtureKubeconfigTarget()
         let realConfig = scratch.appendingPathComponent("real-config", isDirectory: false)
