@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License").
 
 import CryptoKit
+import Darwin
 import Foundation
 import XCTest
 
@@ -259,5 +260,401 @@ final class K8sRuntimeTests: XCTestCase {
         XCTAssertEqual(
             MorbPaths.k8sPayloadDirectory.deletingLastPathComponent().path,
             MorbPaths.currentRuntimeDirectory.path)
+    }
+
+    // MARK: - Kubeconfig merge input
+    //
+    // Every case targets `scratch/kube/config`, never the real ~/.kube/config. The
+    // merge input must be one of: missing, empty, valid text, or refused. A refusal
+    // leaves the file's bytes, mode, contexts and the directory listing untouched,
+    // whether or not a context switch was requested.
+
+    private let fixtureMorbstackConfig = """
+        apiVersion: v1
+        clusters:
+        - cluster:
+            server: https://127.0.0.1:6443
+          name: morbstack
+        contexts:
+        - context:
+            cluster: morbstack
+            user: morbstack
+          name: morbstack
+        current-context: morbstack
+        kind: Config
+        preferences: {}
+        users:
+        - name: morbstack
+          user:
+            token: FIXTURE-MORBSTACK
+        """
+
+    private let fixtureMultiContext = """
+        apiVersion: v1
+        clusters:
+        - cluster:
+            server: https://prod.fixture.invalid
+          name: production
+        - cluster:
+            server: https://staging.fixture.invalid:6443
+          name: staging
+        contexts:
+        - context:
+            cluster: production
+            user: prod-admin
+          name: production
+        - context:
+            cluster: staging
+            user: staging-dev
+          name: staging
+        current-context: production
+        kind: Config
+        preferences: {}
+        users:
+        - name: prod-admin
+          user:
+            token: FIXTURE-PROD
+        - name: staging-dev
+          user:
+            token: FIXTURE-STAGING
+        """
+
+    /// `scratch/kube/config`, with its parent created and nothing at the path itself.
+    private func fixtureKubeconfigTarget() throws -> URL {
+        let dir = scratch.appendingPathComponent("kube", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("config", isDirectory: false)
+    }
+
+    /// Stand-in for `~/.morbstack/kubeconfig`, outside the target's directory so it
+    /// never shows up in the refusal listing check.
+    private func fixtureHostKubeconfig() throws -> URL {
+        let url = scratch.appendingPathComponent("morbstack-kubeconfig", isDirectory: false)
+        try Data(fixtureMorbstackConfig.utf8).write(to: url)
+        return url
+    }
+
+    /// The item's own mode bits (not a symlink's target's).
+    private func mode(of url: URL) throws -> Int16? {
+        (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?
+            .int16Value
+    }
+
+    private func fileType(at url: URL, file: StaticString = #filePath, line: UInt = #line) -> mode_t {
+        var metadata = stat()
+        let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return lstat(path, &metadata)
+        }
+        XCTAssertEqual(result, 0, "lstat failed for \(url.path): \(errno)", file: file, line: line)
+        return metadata.st_mode & mode_t(S_IFMT)
+    }
+
+    private func makeDisposableFIFO(
+        at url: URL, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.mkfifo(path, mode_t(0o600))
+        }
+        XCTAssertEqual(result, 0, "mkfifo failed for \(url.path): \(errno)", file: file, line: line)
+    }
+
+    private func makeDisposableSocketDirectory() throws -> URL {
+        let name = "mb-k8s-\(UUID().uuidString.prefix(8))"
+        let candidate = FileManager.default.temporaryDirectory
+            .appendingPathComponent(name, isDirectory: true)
+        let directory: URL
+        if candidate.appendingPathComponent("s", isDirectory: false).path.utf8.count
+            < POSIXSocketSupport.sunPathCapacity
+        {
+            directory = candidate
+        } else {
+            directory = URL(fileURLWithPath: "/tmp", isDirectory: true)
+                .appendingPathComponent(name, isDirectory: true)
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    private func assertMergeRefused(
+        at target: URL, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let dir = target.deletingLastPathComponent()
+        let listingBefore = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
+        let modeBefore = try mode(of: target)
+
+        XCTAssertThrowsError(try K8sManager.readMergeInput(at: target), file: file, line: line)
+        for switchContext in [false, true] {
+            XCTAssertThrowsError(
+                try K8sManager.mergeIntoKubeconfig(
+                    at: target, morbstackConfig: fixtureMorbstackConfig,
+                    switchContext: switchContext),
+                "switchContext=\(switchContext) must be refused", file: file, line: line
+            ) { error in
+                XCTAssertTrue(error is MorbError, "got \(error)", file: file, line: line)
+                let message = "\(error)"
+                XCTAssertTrue(message.contains(target.path), message, file: file, line: line)
+                XCTAssertTrue(message.contains("Nothing was merged"), message, file: file, line: line)
+            }
+
+            // The full `--merge` sequence the daemon runs must refuse before it ever
+            // asks for Morbstack's own kubeconfig (no forward, no guest round trip).
+            var hostKubeconfigCalls = 0
+            XCTAssertThrowsError(
+                try K8sManager.mergeIntoKubeconfig(
+                    at: target, switchContext: switchContext,
+                    hostKubeconfig: {
+                        hostKubeconfigCalls += 1
+                        return try self.fixtureHostKubeconfig()
+                    }),
+                "the --merge sequence with switchContext=\(switchContext) must be refused",
+                file: file, line: line)
+            XCTAssertEqual(
+                hostKubeconfigCalls, 0, "refusal must precede host kubeconfig generation",
+                file: file, line: line)
+        }
+
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted(), listingBefore,
+            "a refusal must not leave a backup or temporary file behind", file: file, line: line)
+        XCTAssertEqual(try mode(of: target), modeBefore, "mode must be untouched", file: file, line: line)
+    }
+
+    func testMissingKubeconfigIsNilAndGetsAFreshConfigWithNoBackup() throws {
+        let target = try fixtureKubeconfigTarget()
+        XCTAssertNil(try K8sManager.readMergeInput(at: target))
+
+        let outcome = try K8sManager.mergeIntoKubeconfig(
+            at: target, morbstackConfig: fixtureMorbstackConfig, switchContext: false)
+
+        XCTAssertNil(outcome.backupPath)
+        XCTAssertFalse(outcome.replacedExisting)
+        XCTAssertFalse(outcome.switchedContext)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), fixtureMorbstackConfig)
+        XCTAssertEqual(try mode(of: target), 0o600)
+    }
+
+    func testEmptyKubeconfigIsEmptyTextAndIsBackedUpBeforeAFreshConfig() throws {
+        let target = try fixtureKubeconfigTarget()
+        try Data().write(to: target)
+        XCTAssertEqual(try K8sManager.readMergeInput(at: target), "")
+
+        let outcome = try K8sManager.mergeIntoKubeconfig(
+            at: target, morbstackConfig: fixtureMorbstackConfig, switchContext: false)
+
+        let backup = try XCTUnwrap(outcome.backupPath, "an existing (empty) file is still backed up")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: backup)), Data())
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), fixtureMorbstackConfig)
+    }
+
+    func testValidMultiContextKubeconfigIsMergedAndKeepsEveryContext() throws {
+        let target = try fixtureKubeconfigTarget()
+        let original = Data(fixtureMultiContext.utf8)
+        try original.write(to: target)
+        XCTAssertEqual(try K8sManager.readMergeInput(at: target), fixtureMultiContext)
+
+        let outcome = try K8sManager.mergeIntoKubeconfig(
+            at: target, morbstackConfig: fixtureMorbstackConfig, switchContext: false)
+
+        let merged = try String(contentsOf: target, encoding: .utf8)
+        for survivor in [
+            "name: production", "name: staging", "name: prod-admin", "name: staging-dev",
+            "token: FIXTURE-PROD", "token: FIXTURE-STAGING", "current-context: production",
+        ] {
+            XCTAssertTrue(merged.contains(survivor), "merge dropped `\(survivor)`:\n\(merged)")
+        }
+        XCTAssertTrue(merged.contains("name: morbstack"))
+        XCTAssertFalse(merged.contains("current-context: morbstack"))
+        let backup = try XCTUnwrap(outcome.backupPath)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: backup)), original)
+    }
+
+    func testMergeSequenceOnAFixtureTargetMergesAndHonoursSwitchContext() throws {
+        // The path `morb k8s kubeconfig --merge --switch-context` takes through the
+        // daemon, with only the target and the host kubeconfig swapped for fixtures.
+        let target = try fixtureKubeconfigTarget()
+        let original = Data(fixtureMultiContext.utf8)
+        try original.write(to: target)
+        var hostKubeconfigCalls = 0
+
+        let outcome = try K8sManager.mergeIntoKubeconfig(
+            at: target, switchContext: true,
+            hostKubeconfig: {
+                hostKubeconfigCalls += 1
+                return try self.fixtureHostKubeconfig()
+            })
+
+        XCTAssertEqual(hostKubeconfigCalls, 1)
+        XCTAssertTrue(outcome.switchedContext)
+        let merged = try String(contentsOf: target, encoding: .utf8)
+        XCTAssertTrue(merged.contains("current-context: morbstack"))
+        XCTAssertTrue(merged.contains("name: production") && merged.contains("name: staging"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: try XCTUnwrap(outcome.backupPath))), original)
+    }
+
+    func testNonUTF8KubeconfigIsRefusedAndKeptByteForByte() throws {
+        let target = try fixtureKubeconfigTarget()
+        // A valid multi-context config with one invalid UTF-8 sequence in a comment.
+        var original = Data("# owner: ".utf8)
+        original.append(contentsOf: [0xC3, 0x28, 0xFF, 0x0A])
+        original.append(Data(fixtureMultiContext.utf8))
+        try original.write(to: target)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: target.path)
+
+        try assertMergeRefused(at: target)
+
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertEqual(try mode(of: target), 0o644, "a refusal must not tighten the mode either")
+    }
+
+    func testUTF16KubeconfigIsRefusedRatherThanReadAsNULPaddedText() throws {
+        // ASCII-only UTF-16 without a BOM is technically valid UTF-8 (every other
+        // byte is NUL), so this pins the explicit NUL check.
+        let target = try fixtureKubeconfigTarget()
+        let original = try XCTUnwrap(fixtureMultiContext.data(using: .utf16LittleEndian))
+        try original.write(to: target)
+
+        try assertMergeRefused(at: target)
+
+        XCTAssertEqual(try Data(contentsOf: target), original)
+    }
+
+    func testUnreadableKubeconfigIsRefusedAndKeptByteForByte() throws {
+        let target = try fixtureKubeconfigTarget()
+        let original = Data(fixtureMultiContext.utf8)
+        try original.write(to: target)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o000))], ofItemAtPath: target.path)
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: target.path)
+        }
+        try XCTSkipIf(
+            FileManager.default.isReadableFile(atPath: target.path),
+            "mode 000 is still readable (running as root?), so this cannot be unreadable")
+
+        try assertMergeRefused(at: target)
+
+        XCTAssertEqual(try mode(of: target), 0o000)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: target.path)
+        XCTAssertEqual(try Data(contentsOf: target), original)
+    }
+
+    func testDirectoryAtTheKubeconfigPathIsRefusedAndLeftInPlace() throws {
+        let target = try fixtureKubeconfigTarget()
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let inner = target.appendingPathComponent("keep")
+        try Data("inner".utf8).write(to: inner)
+
+        try assertMergeRefused(at: target)
+
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue)
+        XCTAssertEqual(try Data(contentsOf: inner), Data("inner".utf8))
+    }
+
+    func testDanglingSymlinkAtTheKubeconfigPathIsRefusedAndTheLinkKept() throws {
+        // Reads as "no such file", but replacing the user's link with a regular
+        // file is not the same as creating a missing config.
+        let target = try fixtureKubeconfigTarget()
+        let destination = target.deletingLastPathComponent().appendingPathComponent("gone").path
+        try FileManager.default.createSymbolicLink(
+            atPath: target.path, withDestinationPath: destination)
+
+        try assertMergeRefused(at: target)
+
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: target.path), destination)
+    }
+
+    func testFIFOAtTheKubeconfigPathIsRefusedWithoutBlockingAndLeftInPlace() throws {
+        let target = try fixtureKubeconfigTarget()
+        makeDisposableFIFO(at: target)
+
+        try assertMergeRefused(at: target)
+
+        XCTAssertThrowsError(try K8sManager.readMergeInput(at: target)) { error in
+            XCTAssertTrue("\(error)".contains("FIFO"), "got \(error)")
+        }
+        XCTAssertEqual(fileType(at: target), mode_t(S_IFIFO))
+    }
+
+    func testSymlinkToFIFOAtTheKubeconfigPathIsRefusedWithoutBlockingAndKept() throws {
+        let target = try fixtureKubeconfigTarget()
+        let fifo = scratch.appendingPathComponent("kubeconfig.fifo", isDirectory: false)
+        makeDisposableFIFO(at: fifo)
+        try FileManager.default.createSymbolicLink(atPath: target.path, withDestinationPath: fifo.path)
+
+        try assertMergeRefused(at: target)
+
+        XCTAssertThrowsError(try K8sManager.readMergeInput(at: target)) { error in
+            XCTAssertTrue("\(error)".contains("FIFO"), "got \(error)")
+        }
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: target.path), fifo.path)
+        XCTAssertEqual(fileType(at: fifo), mode_t(S_IFIFO))
+    }
+
+    func testSymlinkToDeviceAtTheKubeconfigPathIsRefusedAndTheLinkKept() throws {
+        let target = try fixtureKubeconfigTarget()
+        try FileManager.default.createSymbolicLink(atPath: target.path, withDestinationPath: "/dev/null")
+
+        try assertMergeRefused(at: target)
+
+        XCTAssertThrowsError(try K8sManager.readMergeInput(at: target)) { error in
+            XCTAssertTrue("\(error)".contains("character device"), "got \(error)")
+        }
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: target.path), "/dev/null")
+    }
+
+    func testUnixSocketAndSymlinkToSocketAtTheKubeconfigPathAreRefused() throws {
+        let socketDir = try makeDisposableSocketDirectory()
+        defer { try? FileManager.default.removeItem(at: socketDir) }
+
+        let socketURL = socketDir.appendingPathComponent("s", isDirectory: false)
+        let sockFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(sockFD, 0, "socket(AF_UNIX) failed: \(errno)")
+        defer { if sockFD >= 0 { Darwin.close(sockFD) } }
+
+        var address = try POSIXSocketSupport.makeAddress(path: socketURL.path)
+        let length = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let bindResult = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { generic in
+                Darwin.bind(sockFD, generic, length)
+            }
+        }
+        XCTAssertEqual(bindResult, 0, "bind(\(socketURL.path)) failed: \(errno)")
+
+        try assertMergeRefused(at: socketURL)
+        XCTAssertThrowsError(try K8sManager.readMergeInput(at: socketURL)) { error in
+            XCTAssertTrue("\(error)".contains("socket"), "got \(error)")
+        }
+        XCTAssertEqual(fileType(at: socketURL), mode_t(S_IFSOCK))
+
+        let target = try fixtureKubeconfigTarget()
+        try FileManager.default.createSymbolicLink(
+            atPath: target.path, withDestinationPath: socketURL.path)
+
+        try assertMergeRefused(at: target)
+        XCTAssertThrowsError(try K8sManager.readMergeInput(at: target)) { error in
+            XCTAssertTrue("\(error)".contains("socket"), "got \(error)")
+        }
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: target.path), socketURL.path)
+    }
+
+    func testSymlinkToValidKubeconfigIsReadAsMergeInput() throws {
+        let target = try fixtureKubeconfigTarget()
+        let realConfig = scratch.appendingPathComponent("real-config", isDirectory: false)
+        try Data(fixtureMultiContext.utf8).write(to: realConfig)
+        try FileManager.default.createSymbolicLink(
+            atPath: target.path, withDestinationPath: realConfig.path)
+
+        XCTAssertEqual(try K8sManager.readMergeInput(at: target), fixtureMultiContext)
     }
 }
