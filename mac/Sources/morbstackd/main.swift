@@ -33,6 +33,12 @@ func printError(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
+// Run in our own session and ignore SIGHUP: a daemon auto-spawned from a terminal
+// must not die (unsuspended, mid-write) when that terminal closes. `setsid` fails
+// harmlessly with EPERM when launchd already made us a group leader.
+_ = setsid()
+signal(SIGHUP, SIG_IGN)
+
 var quiet = false
 
 /// Who launched this daemon, when it was not launched by hand.
@@ -80,6 +86,8 @@ while !pendingArguments.isEmpty {
 var daemon: Daemon?
 
 do {
+    // launchd jobs start at 256 descriptors; each published-port relay needs two.
+    FileDescriptorLimit.raise()
     try MorbPaths.ensureDirectories()
     let log = MorbLog(fileURL: MorbPaths.daemonLog, echoToStderr: !quiet)
 

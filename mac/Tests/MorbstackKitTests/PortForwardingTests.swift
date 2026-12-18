@@ -11,6 +11,20 @@ import XCTest
 /// Coverage for turning Docker Engine API documents into Mac-side listeners.
 final class PortForwardingTests: XCTestCase {
 
+    private static let hangBudget: TimeInterval = 120
+    private var watchdog: TestHangWatchdog?
+
+    override func setUp() {
+        super.setUp()
+        watchdog = TestHangWatchdog(testName: name, budget: Self.hangBudget)
+    }
+
+    override func tearDown() {
+        super.tearDown()
+        watchdog?.disarm()
+        watchdog = nil
+    }
+
     /// A hermetic stand-in for the real host-endpoint probe.
     ///
     /// `inspectContainerCreate` really binds the endpoint it is asked about, so a
@@ -666,16 +680,14 @@ final class PortForwardingTests: XCTestCase {
             close(fds[0])
             close(fds[1])
         }
-        XCTAssertTrue(POSIXSocketSupport.writeAll(fds[1], Data("OK\nHTTP/1.1 200 OK\r\n".utf8)))
+        XCTAssertTrue(BoundedTestSocketIO.writeAll(fds[1], Data("OK\nHTTP/1.1 200 OK\r\n".utf8), timeout: 5))
 
         let line = try StreamDial.readReplyLine(fd: fds[0], deadline: Date().addingTimeInterval(2))
         XCTAssertEqual(line, "OK")
 
-        var buffer = [UInt8](repeating: 0, count: 64)
-        let n = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(fds[0], into: raw.baseAddress!, count: raw.count)
-        }
-        XCTAssertEqual(String(decoding: buffer[0..<max(0, n)], as: UTF8.self), "HTTP/1.1 200 OK\r\n")
+        let remaining = BoundedTestSocketIO.readAvailable(
+            fds[0], atLeast: "HTTP/1.1 200 OK\r\n".utf8.count, timeout: 5)
+        XCTAssertEqual(String(decoding: remaining, as: UTF8.self), "HTTP/1.1 200 OK\r\n")
     }
 
     func testReplyReaderTimesOutRatherThanHanging() throws {
@@ -764,7 +776,7 @@ final class PortForwardingTests: XCTestCase {
             DatagramDial.writeFrame(
                 fd: sockets[1],
                 datagram: Data(repeating: 0, count: DatagramDial.maximumDatagramBytes + 1)))
-        XCTAssertTrue(POSIXSocketSupport.writeAll(sockets[1], Data([0, 1, 0, 0])))
+        XCTAssertTrue(BoundedTestSocketIO.writeAll(sockets[1], Data([0, 1, 0, 0]), timeout: 5))
         XCTAssertThrowsError(try DatagramDial.readFrame(fd: sockets[0]))
     }
 

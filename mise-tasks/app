@@ -225,7 +225,9 @@ verify_host_toolchain dist/Morbstack.app/Contents/Resources/host-bin sealed
 codesign --force --sign - dist/Morbstack.app
 
 # Fail loudly rather than shipping a daemon that cannot boot the guest.
-codesign -d --entitlements - dist/Morbstack.app/Contents/MacOS/morbstackd 2>&1 \
-	| grep -q "com.apple.security.virtualization" \
-	|| { echo "error: morbstackd lost its virtualization entitlement during signing" >&2; exit 1; }
+if ! entitlements_out="$(codesign -d --entitlements - dist/Morbstack.app/Contents/MacOS/morbstackd 2>&1)" \
+	|| ! grep -q "com.apple.security.virtualization" <<< "$entitlements_out"; then
+	echo "error: morbstackd lost its virtualization entitlement during signing" >&2
+	exit 1
+fi
 echo "built dist/Morbstack.app"

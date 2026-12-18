@@ -535,14 +535,197 @@ public final class K8sManager {
     /// cluster must never silently retarget a `kubectl` that was pointing somewhere
     /// that matters.
     public func mergeIntoUserKubeconfig(switchContext: Bool = false) throws -> K8s.MergeOutcome {
-        let (path, _) = try writeHostKubeconfig()
-        let ours = try String(contentsOf: path, encoding: .utf8)
-        let target = MorbPaths.userKubeconfig
-        let existing = (try? String(contentsOf: target, encoding: .utf8)) ?? ""
+        try Self.mergeIntoKubeconfig(
+            at: MorbPaths.userKubeconfig, switchContext: switchContext,
+            hostKubeconfig: { try self.writeHostKubeconfig().path })
+    }
+
+    /// The whole `morb k8s kubeconfig --merge` sequence against an explicit target,
+    /// so it can be exercised end to end on a fixture path without a VM.
+    ///
+    /// Refuses an unreadable or undecodable target before calling `hostKubeconfig`:
+    /// the merge is going to be refused anyway, so there is no reason to start a
+    /// forward or regenerate Morbstack's own kubeconfig first.
+    static func mergeIntoKubeconfig(
+        at target: URL, switchContext: Bool, now: Date = Date(),
+        hostKubeconfig: () throws -> URL
+    ) throws -> K8s.MergeOutcome {
+        _ = try readMergeInput(at: target)
+        let ours = try String(contentsOf: try hostKubeconfig(), encoding: .utf8)
+        return try mergeIntoKubeconfig(
+            at: target, morbstackConfig: ours, switchContext: switchContext, now: now)
+    }
+
+    /// Reads the kubeconfig at `url` as merge input, distinguishing "nothing there"
+    /// from "something there that cannot be read" or is not a regular file.
+    ///
+    /// Uses a nonblocking `open(2)` followed by `fstat(2)` on the opened descriptor so
+    /// FIFOs, devices, sockets, directories, and symlinks to non-regular files are
+    /// rejected before any potentially blocking read, even across a concurrent path swap.
+    ///
+    /// - Returns: `nil` when no file exists at `url`; otherwise its exact UTF-8 text,
+    ///   which may be empty.
+    /// - Throws: ``MorbError/io(_:)`` when something exists but cannot be read or is not
+    ///   a regular file (for example permissions, a directory, a FIFO, a device, a
+    ///   socket, or a dangling symlink at that path), and ``MorbError/config(_:)`` when
+    ///   it is not NUL-free, valid UTF-8. Treating either as empty would make the merge
+    ///   take the new-config path and overwrite a file it never understood, so the caller
+    ///   must stop instead.
+    static func readMergeInput(at url: URL) throws -> String? {
+        let (fd, openErrno) = openMergeInputDescriptor(at: url)
+        guard fd >= 0 else {
+            if openErrno == ENOENT {
+                // A symlink whose target is gone also fails with ENOENT, but the link
+                // itself is the user's and the atomic write would replace it with a
+                // regular file. Only a path with nothing at all is "missing".
+                if let linkMetadata = fileStatus(at: url, followSymlinks: false),
+                    (linkMetadata.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK)
+                {
+                    throw MorbError.io(
+                        "\(url.path) is a symbolic link to a file that does not exist. "
+                            + Self.mergeRefusedSuffix)
+                }
+                return nil
+            }
+            // Some non-regular files fail at open(2) itself (for example EOPNOTSUPP on a
+            // Unix domain socket on macOS or EACCES on an unreadable directory/special
+            // file). Surface the non-regular-file refusal when stat(2) can see it.
+            if let metadata = fileStatus(at: url, followSymlinks: true) {
+                try requireRegularFile(metadata, at: url)
+            }
+            throw MorbError.io(
+                "\(url.path) exists but could not be read (\(String(cString: strerror(openErrno)))). "
+                    + Self.mergeRefusedSuffix)
+        }
+        defer { Darwin.close(fd) }
+
+        let (metadata, fstatErrno) = descriptorStatus(for: fd)
+        guard let metadata else {
+            throw MorbError.io(
+                "\(url.path) exists but could not be read (\(String(cString: strerror(fstatErrno)))). "
+                    + Self.mergeRefusedSuffix)
+        }
+        try requireRegularFile(metadata, at: url)
+
+        let data = try readAll(from: fd, at: url, expectedSize: metadata.st_size)
+        // NUL is never valid in YAML, and ASCII-only UTF-16 without a BOM is still
+        // well-formed UTF-8 once every other byte is NUL, so reject it explicitly.
+        guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+            throw MorbError.config(
+                "\(url.path) is not valid UTF-8 text, so Morbstack cannot merge into it "
+                    + "without risking its contents. " + Self.mergeRefusedSuffix)
+        }
+        return text
+    }
+
+    /// Merges `morbstackConfig` into the kubeconfig at `target`, re-reading it
+    /// immediately before the write.
+    ///
+    /// A missing or empty target gets Morbstack's config on its own; a readable one is
+    /// merged; an unreadable or non-UTF-8 one throws from ``readMergeInput(at:)``
+    /// before any backup, write, permission change or context switch happens.
+    static func mergeIntoKubeconfig(
+        at target: URL, morbstackConfig: String, switchContext: Bool, now: Date = Date()
+    ) throws -> K8s.MergeOutcome {
+        let existing = try readMergeInput(at: target) ?? ""
         let (merged, replaced) = K8s.mergeKubeconfig(
-            existing: existing, morbstackConfig: ours, switchContext: switchContext)
+            existing: existing, morbstackConfig: morbstackConfig, switchContext: switchContext)
         return try K8s.writeMergedKubeconfig(
-            merged, to: target, replacedExisting: replaced, switchedContext: switchContext)
+            merged, to: target, replacedExisting: replaced, switchedContext: switchContext,
+            now: now)
+    }
+
+    // Computed, not stored: MorbPaths.kubeconfig follows MORBSTACK_HOME.
+    private static var mergeRefusedSuffix: String {
+        "Nothing was merged: the file, its permissions and its current-context were left "
+        + "exactly as they were. Fix the file, or point kubectl at Morbstack's own "
+        + "kubeconfig with `export KUBECONFIG=\(MorbPaths.kubeconfig.path)`."
+    }
+
+    private static func openMergeInputDescriptor(at url: URL) -> (fd: Int32, errnoValue: Int32) {
+        url.withUnsafeFileSystemRepresentation { path -> (fd: Int32, errnoValue: Int32) in
+            guard let path else { return (-1, EINVAL) }
+            while true {
+                let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)
+                if fd >= 0 { return (fd, 0) }
+                let code = errno
+                if code == EINTR { continue }
+                return (-1, code)
+            }
+        }
+    }
+
+    private static func fileStatus(at url: URL, followSymlinks: Bool) -> stat? {
+        var metadata = stat()
+        let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return followSymlinks ? stat(path, &metadata) : lstat(path, &metadata)
+        }
+        return result == 0 ? metadata : nil
+    }
+
+    private static func descriptorStatus(for fd: Int32) -> (metadata: stat?, errnoValue: Int32) {
+        var metadata = stat()
+        if Darwin.fstat(fd, &metadata) == 0 {
+            return (metadata, 0)
+        }
+        return (nil, errno)
+    }
+
+    private static func requireRegularFile(_ metadata: stat, at url: URL) throws {
+        switch metadata.st_mode & mode_t(S_IFMT) {
+        case mode_t(S_IFREG):
+            return
+        case mode_t(S_IFDIR):
+            throw MorbError.io(
+                "\(url.path) is a directory, not a kubeconfig file. "
+                    + Self.mergeRefusedSuffix)
+        case mode_t(S_IFIFO):
+            throw MorbError.io(
+                "\(url.path) is a FIFO (named pipe), not a regular kubeconfig file. "
+                    + Self.mergeRefusedSuffix)
+        case mode_t(S_IFCHR):
+            throw MorbError.io(
+                "\(url.path) is a character device, not a regular kubeconfig file. "
+                    + Self.mergeRefusedSuffix)
+        case mode_t(S_IFBLK):
+            throw MorbError.io(
+                "\(url.path) is a block device, not a regular kubeconfig file. "
+                    + Self.mergeRefusedSuffix)
+        case mode_t(S_IFSOCK):
+            throw MorbError.io(
+                "\(url.path) is a socket, not a regular kubeconfig file. "
+                    + Self.mergeRefusedSuffix)
+        default:
+            throw MorbError.io(
+                "\(url.path) is not a regular kubeconfig file. "
+                    + Self.mergeRefusedSuffix)
+        }
+    }
+
+    private static func readAll(from fd: Int32, at url: URL, expectedSize: off_t) throws -> Data {
+        var data = Data()
+        if expectedSize > 0 {
+            data.reserveCapacity(Int(min(expectedSize, 1 << 20)))
+        }
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { rawBuffer -> Int in
+                guard let baseAddress = rawBuffer.baseAddress else { return 0 }
+                return Darwin.read(fd, baseAddress, rawBuffer.count)
+            }
+            if count > 0 {
+                data.append(contentsOf: buffer[..<count])
+            } else if count == 0 {
+                return data
+            } else {
+                let code = errno
+                if code == EINTR { continue }
+                throw MorbError.io(
+                    "\(url.path) exists but could not be read (\(String(cString: strerror(code)))). "
+                        + Self.mergeRefusedSuffix)
+            }
+        }
     }
 
     // MARK: Payload install

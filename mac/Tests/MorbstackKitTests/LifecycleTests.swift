@@ -17,9 +17,11 @@ import XCTest
 /// object is constructed, and the test skips rather than proceed if it did not take.
 final class LifecycleTests: XCTestCase {
 
+    private static let hangBudget: TimeInterval = 120
     private var home: URL?
     /// Whatever `MORBSTACK_HOME` was before this test hijacked it.
     private var previousHome: String?
+    private var watchdog: TestHangWatchdog?
 
     override func setUpWithError() throws {
         previousHome = ProcessInfo.processInfo.environment["MORBSTACK_HOME"]
@@ -35,6 +37,7 @@ final class LifecycleTests: XCTestCase {
         }
         try MorbPaths.ensureDirectories()
         home = directory
+        watchdog = TestHangWatchdog(testName: name, budget: Self.hangBudget)
     }
 
     override func tearDownWithError() throws {
@@ -48,6 +51,8 @@ final class LifecycleTests: XCTestCase {
             unsetenv("MORBSTACK_HOME")
         }
         previousHome = nil
+        watchdog?.disarm()
+        watchdog = nil
     }
 
     /// A logger that writes nowhere, so the suite stays quiet.

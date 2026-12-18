@@ -64,7 +64,8 @@ INITRD_BUILT="${MORBSTACK_HOME}/data/kernel/initrd.img"
 # under that same version. Resolve both rather than hardcoding "0.1.0-m0", so this
 # keeps working after a version bump instead of quietly checking nothing.
 INITRD_STAGED="${MORBSTACK_HOME}/data/runtime/current/kernel/initrd.img"
-BUNDLE_INITRD=$(find "${BUNDLE}/Contents/Resources/runtime" -type f -path '*/kernel/initrd.img' 2>/dev/null | head -1)
+bundle_initrds=$(find "${BUNDLE}/Contents/Resources/runtime" -type f -path '*/kernel/initrd.img' 2>/dev/null || true)
+BUNDLE_INITRD="${bundle_initrds%%$'\n'*}"
 BUNDLE_INITRD="${BUNDLE_INITRD:-${BUNDLE}/Contents/Resources/runtime/<version>/kernel/initrd.img}"
 
 # A check that silently does not run is the same disease this task exists to
@@ -135,7 +136,8 @@ echo
 echo "== running daemon =="
 
 # Same path, different inode. This one re-filed a fixed bug as an open blocker.
-daemon_pid=$(pgrep -f "Morbstack.app/Contents/MacOS/morbstackd" | head -1)
+daemon_pids=$(pgrep -f "Morbstack.app/Contents/MacOS/morbstackd" || true)
+daemon_pid="${daemon_pids%%$'\n'*}"
 if [ -z "$daemon_pid" ]; then
 	note "no daemon running (fine if you meant that)"
 else
@@ -167,7 +169,8 @@ echo "== code signing =="
 # app looks perfectly fine until someone tries.
 SIGNED_D="${BUNDLE}/Contents/MacOS/morbstackd"
 if [ -e "$SIGNED_D" ]; then
-	if codesign -d --entitlements - "$SIGNED_D" 2>/dev/null | grep -q "com.apple.security.virtualization"; then
+	if entitlements_out=$(codesign -d --entitlements - "$SIGNED_D" 2>/dev/null) \
+		&& grep -q "com.apple.security.virtualization" <<< "$entitlements_out"; then
 		ok "bundled morbstackd carries the virtualization entitlement"
 	else
 		fail "bundled morbstackd has NO virtualization entitlement — it cannot boot a VM"
@@ -184,7 +187,8 @@ fi
 # two independent signatures, two checks.
 DEBUG_D="mac/.build/debug/morbstackd"
 if [ -e "$DEBUG_D" ]; then
-	if codesign -d --entitlements - "$DEBUG_D" 2>/dev/null | grep -q "com.apple.security.virtualization"; then
+	if entitlements_out=$(codesign -d --entitlements - "$DEBUG_D" 2>/dev/null) \
+		&& grep -q "com.apple.security.virtualization" <<< "$entitlements_out"; then
 		ok "debug morbstackd carries the virtualization entitlement"
 	else
 		fail "debug morbstackd lost its entitlement to a later swift build"

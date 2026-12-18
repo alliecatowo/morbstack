@@ -1,26 +1,20 @@
 name: CI
 
-# `push:` is restricted to main on purpose. It used to be unrestricted, and
-# with `pull_request:` alongside it every push to a PR branch started TWO full
-# runs — 62 push runs and 38 pull_request runs over three days, most of them
-# duplicate pairs of the same commit. A PR branch is covered by the
-# pull_request event; main is covered by push. Nothing needs both.
-#
-# Docs-only pushes are excluded outright. Three of the four jobs below run on
-# macOS, which GitHub bills at a 10x minute multiplier, and a large share of
-# this project's commits touch only Markdown. Rebuilding Swift and Rust to
-# validate a sentence in TASKS.md is pure cost. `workflow_dispatch` is always
-# available when a docs change genuinely needs a run.
+# PR refs and branch pushes use separate concurrency groups. Run feature
+# branches through pull_request once, with manual dispatch available before
+# a PR opens. Keep main and all tag pushes covered (#41).
 on:
   push:
     branches: [main]
+    tags: ["**"]
     paths-ignore: ['**/*.md', 'docs/**', 'TASKS.md', 'LICENSE', '.gitignore']
   pull_request:
     paths-ignore: ['**/*.md', 'docs/**', 'TASKS.md', 'LICENSE', '.gitignore']
   workflow_dispatch:
 
-# Cancel a superseded run on the same branch/PR rather than letting two
-# copies of the same workflow race each other for runner minutes.
+# Cancel a superseded run on the same ref (main, a tag, or a PR) rather
+# than letting two copies of the same workflow race each other for runner
+# minutes.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -39,19 +33,15 @@ jobs:
   # ---------------------------------------------------------------------
   changes:
     runs-on: ubuntu-latest
-    # On a pull_request event paths-filter does not diff locally — it calls the
-    # API's listFiles, which the workflow-level `contents: read` does not cover.
-    # Without this the job fails with "Resource not accessible by integration"
-    # and takes every downstream job with it. Scoped to this job rather than
-    # raised workflow-wide: nothing else here reads pull requests.
+    # paths-filter uses the PR files API, which needs a scoped read permission.
     permissions:
       contents: read
       pull-requests: read
     outputs:
       guest_image: ${{ steps.filter.outputs.guest_image }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
@@ -65,6 +55,27 @@ jobs:
               - 'mise.toml'
 
   # ---------------------------------------------------------------------
+  # The VS Code extension. Nothing else builds it, which is how an
+  # @types/vscode bump that vsce refuses to package reached main.
+  # ---------------------------------------------------------------------
+  extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: integrations/vscode
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: integrations/vscode/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run package
+
+  # ---------------------------------------------------------------------
   # The dev-loop build: host-arch morbinit (no cross toolchain needed —
   # see mise.toml's build-guest vs cross-build-guest task split) plus both
   # Swift binaries, then both test suites. This is the job every PR must
@@ -75,7 +86,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # macos-26 ships Xcode 26.5, 26.4.1 (default), 26.3, 26.2, and
       # 26.1.1. mac/Package.swift declares swift-tools-version 6.0 and a
@@ -89,14 +100,14 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@v5
 
       # SwiftPM build products. There are no third-party SwiftPM
       # dependencies to resolve (mac/Package.swift is deliberately
       # dependency-free), so this cache buys incremental *compilation*
       # reuse across runs, not dependency-resolution time.
       - name: Cache SwiftPM build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: mac/.build
           key: swiftpm-${{ runner.os }}-${{ hashFiles('mac/Package.swift') }}
@@ -107,7 +118,7 @@ jobs:
       # Cargo.lock even though [dependencies] is empty today (std-only —
       # see NOTICE), so this starts paying off the moment that changes.
       - name: Cache Cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -166,17 +177,13 @@ jobs:
   # one here the same shape as the Rust job below once a config lands,
   # rather than inventing default rules this project hasn't agreed to.
   # ---------------------------------------------------------------------
-  # Linux, not macOS. Nothing this job does is platform-specific — shellcheck,
-  # cargo fmt, clippy on the host and on the aarch64-musl target, and mise task
-  # validation all behave identically, and the guest target is Linux anyway.
-  # It used to run on macos-26, where GitHub's 10x multiplier turned a 1m21s
-  # job into the billing equivalent of ~14 minutes, every run.
+  # Linux is sufficient for these platform-independent static checks.
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
 
       - name: Set up toolchain
         run: mise trust && mise install
@@ -204,22 +211,20 @@ jobs:
       - name: Cargo clippy
         run: cd guest/morbinit && mise x -- cargo clippy --all-targets -- -D warnings
 
-      # ShellCheck ships preinstalled on GitHub's macOS runner images; the
-      # fallback install only matters if that ever changes, and keeps
-      # this step runnable rather than aspirational either way.
+      # ShellCheck is on the Ubuntu runner image; install it (and zsh for the
+      # completion parser below) if a future image drops either tool.
       - name: ShellCheck
         run: |
-          command -v shellcheck >/dev/null 2>&1 || brew install shellcheck
+          if ! command -v shellcheck >/dev/null 2>&1 || ! command -v zsh >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck zsh
+          fi
           shellcheck scripts/*.sh scripts/git-hooks/pre-commit
           shellcheck --shell=bash mise-tasks/*
           shellcheck integrations/shell/morb.bash
 
-      # The other two completions are not shell dialects shellcheck knows, so
-      # they get their own interpreter's parser instead. `zsh` and `bash` are
-      # always present on a macOS runner; `fish` is not, and its check is
-      # skipped rather than faked. What each file *declares* is checked by
-      # ShellCompletionDriftTests in the Swift suite — this step only proves
-      # they parse.
+      # Bash is available on the runner; zsh is ensured above. Fish parsing is
+      # optional because fish is not installed on the hosted Ubuntu image.
       - name: Shell completions parse
         run: |
           set -euo pipefail
@@ -240,7 +245,7 @@ jobs:
   # initramfs. This is real end-to-end coverage that `mise run build`/
   # `mise run test` above cannot provide (they only build morbinit for the host
   # arch), but it is also slow — installing the cross toolchain and
-  # downloading ~300MB+ of pinned upstream binaries on every push would
+  # downloading ~300MB+ of pinned upstream binaries on every PR update would
   # burn runner minutes on PRs that never touch guest-boot code at all.
   # So it's gated: only runs when the `changes` job above detects an
   # edit to something this pipeline actually depends on, plus
@@ -257,8 +262,8 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
 
       - name: Install aarch64-unknown-linux-musl cross toolchain
         run: |
@@ -272,7 +277,7 @@ jobs:
         run: rustup target add aarch64-unknown-linux-musl
 
       - name: Cache guest-image build artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             guest/morbinit/target

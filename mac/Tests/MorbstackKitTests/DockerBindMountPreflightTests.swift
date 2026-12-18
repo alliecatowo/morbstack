@@ -12,6 +12,26 @@ final class DockerBindMountPreflightTests: XCTestCase {
     private let privateEtcShare = MorbDirectoryShare(tag: "morbshare2", path: "/private/etc")
     private let privateVarShare = MorbDirectoryShare(tag: "morbshare3", path: "/private/var")
 
+    /// Every test here is pure and finishes in milliseconds. CI nonetheless reported
+    /// three silent 15–45 minute stalls attributed to one of them (issue #51). The
+    /// watchdog turns any real stall in this class into a fast failure that names the
+    /// test. If the stall comes back without the watchdog firing, the hang is in a later
+    /// test and the log attribution was stale. The 30s budget is roughly 10,000 times
+    /// the normal runtime, so it cannot fail a healthy test that is merely slow.
+    private static let hangBudget: TimeInterval = 30
+    private var watchdog: TestHangWatchdog?
+
+    override func setUp() {
+        super.setUp()
+        watchdog = TestHangWatchdog(testName: name, budget: Self.hangBudget)
+    }
+
+    override func tearDown() {
+        super.tearDown()
+        watchdog?.disarm()
+        watchdog = nil
+    }
+
     private func mountedStates(for shares: [MorbDirectoryShare]) -> [String: MorbShares.GuestMountState] {
         Dictionary(uniqueKeysWithValues: shares.map { ($0.path, .mounted) })
     }

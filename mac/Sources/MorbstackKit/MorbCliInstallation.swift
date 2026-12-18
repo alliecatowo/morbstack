@@ -10,6 +10,7 @@
 // eventual first-run sheet *and* from `morb install-cli`, while keeping the side effects
 // small, auditable and reversible.
 
+import Darwin
 import Foundation
 
 public enum MorbCliInstallation {
@@ -99,6 +100,27 @@ public enum MorbCliInstallation {
         /// One marker is present but the managed block has been hand-edited; never try
         /// to repair or remove ambiguous user shell code automatically.
         case malformedExistingBlock(String)
+        /// The profile exists but could not be read or is not UTF-8 text (or is a
+        /// symlink whose target is missing).  Writing would risk replacing the user's
+        /// shell code with only the PATH block, so the profile is left untouched.
+        /// Carries only the path so ``Plan`` equality stays deterministic.
+        case unreadableProfile(String)
+
+        /// Actionable, user-facing guidance for states that leave the profile
+        /// unchanged and need the person to act.  `nil` when nothing is required.
+        public var guidance: String? {
+            switch self {
+            case .unreadableProfile(let profile):
+                return "Morbstack could not read \(profile) as UTF-8 text, so it was left unchanged. "
+                    + "Make sure it is a regular file (or a symlink to one) that you can read (for example `chmod u+r \(profile)`) "
+                    + "and that it is saved as UTF-8, or add `export PATH=\"$HOME/.morbstack/bin:$PATH\"` to it yourself, "
+                    + "then review setup again."
+            case .malformedExistingBlock(let profile):
+                return "Inspect the Morbstack marker lines in \(profile); restore or remove the whole block, then review setup again."
+            default:
+                return nil
+            }
+        }
     }
 
     public enum ContextRegistration: Equatable, Sendable {
@@ -363,7 +385,22 @@ public enum MorbCliInstallation {
         let bin = binDirectory(environment: environment)
         if pathContains(bin, environment: environment) { return .alreadyReachable }
         guard let profile = loginProfile(environment: environment) else { return .unsupportedShell }
-        let contents = (try? String(contentsOf: profile, encoding: .utf8)) ?? ""
+        return profileRegistration(profile: profile, environment: environment, makeDefault: makeDefault)
+    }
+
+    /// Profile-specific half of ``pathRegistration(environment:makeDefault:)``.
+    /// Internal so tests can point it at a disposable profile instead of `$HOME`.
+    static func profileRegistration(
+        profile: URL, environment: [String: String], makeDefault: Bool
+    ) -> PathRegistration {
+        let bin = binDirectory(environment: environment)
+        let contents: String
+        var readable = true
+        switch readProfile(at: profile) {
+        case .missing: contents = ""
+        case .unreadable: contents = ""; readable = false
+        case .text(let text, _): contents = text
+        }
         let hasStart = contents.contains(profileStart)
         let hasEnd = contents.contains(profileEnd)
         if hasStart || hasEnd {
@@ -372,9 +409,11 @@ public enum MorbCliInstallation {
                 : .malformedExistingBlock(profile.path)
         }
         if !makeDefault, let existing = dockerOnPath(excluding: bin, environment: environment) {
+            // No profile edit is planned here, so an unreadable profile is irrelevant.
             return .preservesExistingDocker(existing)
         }
-        return .addToProfile(profile.path)
+        // Never plan a write over a profile whose existing contents are unknown.
+        return readable ? .addToProfile(profile.path) : .unreadableProfile(profile.path)
     }
 
     private static func pathContains(_ wanted: URL, environment: [String: String]) -> Bool {
@@ -433,18 +472,150 @@ public enum MorbCliInstallation {
         }
     }
 
-    private static func installPathRegistration(_ registration: PathRegistration) throws {
+    /// What reading an existing login profile produced.  Only a genuinely absent file
+    /// may be treated as empty; any other failure must stop the profile edit.
+    enum ProfileRead: Equatable {
+        case missing
+        /// Present but unreadable, not UTF-8, not a regular file, or a dangling symlink.
+        case unreadable
+        /// The decoded text plus the exact original bytes, which are what gets written
+        /// back so no re-encoding can alter the person's file.
+        case text(String, Data)
+    }
+
+    static func readProfile(at profile: URL) -> ProfileRead {
+        // Open without blocking before validating the descriptor so a FIFO (or a
+        // symlink to one) cannot hang setup, and read from the validated descriptor
+        // rather than reopening by path. Normal symlinks are followed as usual.
+        let openResult: (fd: Int32, error: Int32) = profile.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return (-1, EINVAL) }
+            while true {
+                let descriptor = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+                if descriptor >= 0 {
+                    return (descriptor, 0)
+                }
+                let code = errno
+                if code == EINTR { continue }
+                return (-1, code)
+            }
+        }
+        guard openResult.fd >= 0 else {
+            if openResult.error == ENOENT {
+                // Distinguish a genuinely absent path from a dangling symlink or an
+                // inaccessible path error (EACCES, ENOTDIR, ELOOP, etc.).
+                let lstatResult: (status: Int32, error: Int32) = profile.withUnsafeFileSystemRepresentation { path in
+                    guard let path else { return (-1, EINVAL) }
+                    var linkInfo = stat()
+                    if Darwin.lstat(path, &linkInfo) == 0 {
+                        return (0, 0)
+                    }
+                    return (-1, errno)
+                }
+                if lstatResult.status != 0 && lstatResult.error == ENOENT {
+                    return .missing
+                }
+            }
+            return .unreadable
+        }
+
+        let fd = openResult.fd
+        defer { _ = Darwin.close(fd) }
+
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG)
+        else {
+            return .unreadable
+        }
+
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            let count: Int = buffer.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return -1 }
+                while true {
+                    let n = Darwin.read(fd, base, raw.count)
+                    if n < 0 && errno == EINTR { continue }
+                    return n
+                }
+            }
+            if count > 0 {
+                data.append(contentsOf: buffer.prefix(count))
+            } else if count == 0 {
+                break
+            } else {
+                return .unreadable
+            }
+        }
+
+        guard let text = String(data: data, encoding: .utf8) else {
+            return .unreadable
+        }
+        return .text(text, data)
+    }
+
+    static func installPathRegistration(_ registration: PathRegistration) throws {
         guard case .addToProfile(let path) = registration else { return }
         let profile = URL(fileURLWithPath: path, isDirectory: false)
-        let old = (try? String(contentsOf: profile, encoding: .utf8)) ?? ""
-        guard !old.contains(profileStart), !old.contains(profileEnd) else {
+        let oldText: String
+        let oldData: Data
+        var existed = true
+        switch readProfile(at: profile) {
+        case .missing:
+            oldText = ""
+            oldData = Data()
+            existed = false
+        case .unreadable:
+            throw MorbError.config(
+                "\(profile.path) exists but could not be read as UTF-8 text; refusing to edit it. "
+                    + (PathRegistration.unreadableProfile(profile.path).guidance ?? ""))
+        case .text(let text, let data):
+            oldText = text
+            oldData = data
+        }
+        guard !oldText.contains(profileStart), !oldText.contains(profileEnd) else {
             throw MorbError.config("\(profile.path) contains an incomplete Morbstack CLI profile block; refusing to edit it")
         }
-        let separator = old.isEmpty || old.hasSuffix("\n") ? "" : "\n"
+        let separator = oldData.isEmpty || oldData.last == UInt8(ascii: "\n") ? "" : "\n"
+        let newData = oldData + Data((separator + profileBlock).utf8)
         do {
-            try (old + separator + profileBlock).write(to: profile, atomically: true, encoding: .utf8)
+            try writePreservingFile(newData, to: profile, existed: existed)
         } catch {
             throw MorbError.io("could not write \(profile.path): \(error.localizedDescription)")
+        }
+    }
+
+    /// Atomically replaces the profile's contents while keeping what the person owns:
+    /// a symlinked profile stays a symlink (the real target is updated) and an existing
+    /// file keeps its POSIX mode.  A brand-new profile is written as before.
+    private static func writePreservingFile(_ data: Data, to profile: URL, existed: Bool) throws {
+        guard existed else {
+            try data.write(to: profile, options: .atomic)
+            return
+        }
+        let fm = FileManager.default
+        let target = profile.resolvingSymlinksInPath()
+        let mode = (try fm.attributesOfItem(atPath: target.path)[.posixPermissions] as? NSNumber)?.int16Value
+        let temporary = target.deletingLastPathComponent()
+            .appendingPathComponent(".\(target.lastPathComponent).morbstack-\(UUID().uuidString)", isDirectory: false)
+        // Create the temporary owner-only and apply the original mode before any byte
+        // is written, so a private profile is never briefly world-readable.
+        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else { throw MorbError.io(String(cString: strerror(errno))) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            if let mode, fchmod(fd, mode_t(mode)) != 0 {
+                throw MorbError.io(String(cString: strerror(errno)))
+            }
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+            guard rename(temporary.path, target.path) == 0 else {
+                throw MorbError.io(String(cString: strerror(errno)))
+            }
+        } catch {
+            try? fm.removeItem(at: temporary)
+            throw error
         }
     }
 

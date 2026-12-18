@@ -129,8 +129,23 @@ DOCKER_ARCHIVE_SHA256="4eb4d1b21131897ed3990aac31039161bf4bdd07fcfb733e996010319
 DOCKER_BIN_NAMES="containerd containerd-shim-runc-v2 ctr docker docker-init docker-proxy dockerd runc"
 
 # --- alpine: 3.24.1 aarch64 minirootfs ---
-ALPINE_RELEASE_URL="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/alpine-minirootfs-3.24.1-aarch64.tar.gz"
+# Alpine publishes only the current build of each package on its CDN, so a pinned apk
+# vanishes the day Alpine ships a newer one (libblkid 2.42.1 did). Every Alpine download
+# therefore walks this mirror list in order; the sha256 pins below keep any mirror honest.
+ALPINE_MIRRORS="
+https://dl-cdn.alpinelinux.org/alpine
+https://mirrors.edge.kernel.org/alpine
+https://uk.alpinelinux.org/alpine
+https://mirror.leaseweb.com/alpine
+https://ftp.halifax.rwth-aachen.de/alpine
+"
+# Point-release path (v3.24/releases/...), not latest-stable/, so the pin outlives 3.24.2.
+ALPINE_RELEASE_PATH="v3.24/releases/aarch64/alpine-minirootfs-3.24.1-aarch64.tar.gz"
+ALPINE_RELEASE_URL="https://dl-cdn.alpinelinux.org/alpine/${ALPINE_RELEASE_PATH}"
 ALPINE_SHA256_SIDECAR_URL="${ALPINE_RELEASE_URL}.sha256"
+# Point releases are immutable, so the hash is pinned here; the same-mirror sidecar
+# is only a cross-check and can no longer vouch for a tampered tarball.
+ALPINE_ROOTFS_SHA256="f55a90f69052c5bd6f92cb09a8f47065970830b194c917a006fb94028e721259"
 
 # --- fsutils: Alpine v3.24 aarch64 apks (btrfs-progs + e2fsprogs +
 # iptables-legacy and their full transitive so:-dependency closure). See
@@ -147,7 +162,7 @@ ALPINE_SHA256_SIDECAR_URL="${ALPINE_RELEASE_URL}.sha256"
 # decision still holds: scripts/mkinitramfs.sh stages that one directory out
 # of this apk and drops its usr/sbin nft binaries on the floor. Without it,
 # dockerd dies on its first NAT rule with "Couldn't load match `addrtype'".
-FSUTILS_APK_REPO_URL="https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64"
+FSUTILS_APK_REPO_PATH="v3.24/main/aarch64"
 # name:version-release:sha256, one per line (name-version-release.apk under
 # FSUTILS_APK_REPO_URL).
 FSUTILS_APKS="
@@ -157,15 +172,15 @@ e2fsprogs-libs:1.47.4-r0:52124971ae397d599aadd79263fcd68fc9e271922ccf8185b124f35
 eudev-libs:3.2.14-r6:330022dcf23de371d8df9b08f9bf9c9e98ced062b7352b518ee977dcaf977956
 iptables:1.8.13-r0:9d22aef2e74346e9d537f6dc964786ab14b35580e3ccc0e4001dc3a725e8fe77
 iptables-legacy:1.8.13-r0:9fa392fcd54aa737c8d998a8bbec39c376a58f6587755726532ac6075f557409
-libblkid:2.42.1-r0:5de536dd5f80772946aebf99211695a1f4ad033568d5c9ebd0d7d1dead33de44
+libblkid:2.42.3-r1:9d0f24976c575c53c12526b6e078edf34c980c153bc8e5f1c1053cbece5b8cfa
 libcom_err:1.47.4-r0:a75b5955ff57046e33fc2842cfe466dc77d8e68305d5c86c6646b38a069490a2
 libeconf:0.8.3-r0:cf0899d49ded0a6891e3cdf1b37887f2ecd77293afe1d8f3cb8937763c83f183
 libip4tc:1.8.13-r0:09d044b760836e8b26056a91e8794349fedf6c7ddeeed4e95640e4fe67cb9d66
 libip6tc:1.8.13-r0:c5f41026c9ed74b1575d203ba9773cfebffd790ea84ef16ae9a4c030cb56ba94
-libuuid:2.42.1-r0:d2f69552b05184ba205dbc8aa0e79f8a080fcf746ec5e5e25eb89d66fbbe6db6
+libuuid:2.42.3-r1:9ce20c7ffe2ccaa7c321893c10564abbca13c3f2edb82f60a35f1f68e004f86c
 libxtables:1.8.13-r0:7535f18d9c7229178bc5e3809e5fea171033e33dfa054d88846512e1f25eefa8
 lzo:2.10-r5:a4d2dc5c6174527784244aff061c330f5c66f28d45fa8588c8076d83f0d2822c
-zstd-libs:1.5.7-r2:2bb5136c89f5b0bbe1554c8915a3b520d5aa63ae2a51d4d821eb81698db5a818
+zstd-libs:1.6.0-r1:923a9b5fffbc8272ce65b67fa7f768a9e3ea55c395b36030dc11635f29645eae
 "
 
 # --- k8s: k3s + cri-dockerd, GUEST aarch64 ---
@@ -267,7 +282,7 @@ KUBECTL_SHA256="4408c85c83fd3a31adaa555bdf3c7a6c81f74b19449a9060ba31ab91926f023d
 
 usage() {
 	cat <<EOF
-Usage: $(basename "$0") [--kernel-only|--docker-only|--alpine-only|--fsutils-only|--host-cli|--cli-only|--compose-only|--buildx-only|--host-kubectl-only|--k8s-only] [-h]
+Usage: $(basename "$0") [--kernel-only|--docker-only|--alpine-only|--fsutils-only|--update-fsutils-pins|--host-cli|--cli-only|--compose-only|--buildx-only|--host-kubectl-only|--k8s-only] [-h]
 
 Fetch and verify all pinned third-party guest assets:
   kernel   -> ${MORBSTACK_HOME}/data/kernel/vmlinux
@@ -285,6 +300,9 @@ Options:
   --docker-only    Only fetch/verify the Docker engine binaries
   --alpine-only    Only fetch/verify the Alpine minirootfs
   --fsutils-only   Only fetch/verify the btrfs-progs/e2fsprogs/iptables-legacy apks
+  --update-fsutils-pins
+                    Print fresh name:version:sha256 pins for the fsutils apks from the
+                    current Alpine index (use when a pinned apk disappears)
   --host-cli       Fetch/verify docker, docker-compose and docker-buildx for the host Mac
   --cli-only       Only fetch/verify the host docker CLI binary
   --compose-only   Only fetch/verify the host docker-compose CLI plugin
@@ -303,6 +321,20 @@ sha256_of() {
 	else
 		shasum -a 256 "$1" | cut -d' ' -f1
 	fi
+}
+
+# alpine_fetch <path under the mirror root> <output file> [extra curl args...]
+# Tries every ALPINE_MIRRORS entry until one serves the file.
+alpine_fetch() {
+	local rel="$1" out="$2" mirror
+	shift 2
+	for mirror in ${ALPINE_MIRRORS}; do
+		if curl --fail --location --silent --show-error --connect-timeout 15 --max-time 300 "$@" --output "${out}" "${mirror}/${rel}" 2>/dev/null; then
+			return 0
+		fi
+		echo "  ${mirror}/${rel} unavailable, trying the next mirror" >&2
+	done
+	return 1
 }
 
 check() { printf '  \033[32m\xE2\x9C\x93\033[0m %s\n' "$1"; }
@@ -487,17 +519,23 @@ fetch_alpine() {
 	# already present, since it's tiny and lets us confirm a cached tarball
 	# is still trustworthy without re-downloading 4MB every run.
 	local sidecar_sha
-	sidecar_sha="$(curl --fail --location --show-error --silent "${ALPINE_SHA256_SIDECAR_URL}" | awk '{print $1}')"
+	local sidecar_tmp
+	sidecar_tmp="$(mktemp "${TMPDIR:-/tmp}/morbstack-alpine-sha.XXXXXX")"
+	alpine_fetch "${ALPINE_RELEASE_PATH}.sha256" "${sidecar_tmp}" || true
+	sidecar_sha="$(awk '{print $1}' "${sidecar_tmp}")"
+	rm -f "${sidecar_tmp}"
 	[ -n "${sidecar_sha}" ] || fail "failed to fetch/parse Alpine sha256 sidecar from ${ALPINE_SHA256_SIDECAR_URL}"
+	[ "${sidecar_sha}" = "${ALPINE_ROOTFS_SHA256}" ] ||
+		fail "alpine sha256 sidecar (${sidecar_sha}) does not match the pin in this script (${ALPINE_ROOTFS_SHA256}); mirror tampered or release re-cut"
 
 	if [ -f "${dest_file}" ]; then
 		local have_sha
 		have_sha="$(sha256_of "${dest_file}")"
-		if [ "${have_sha}" = "${sidecar_sha}" ]; then
+		if [ "${have_sha}" = "${ALPINE_ROOTFS_SHA256}" ]; then
 			check "alpine-minirootfs.tar.gz already present and verified: ${dest_file}"
 			return 0
 		fi
-		echo "  existing ${dest_file} has sha256 ${have_sha}, sidecar says ${sidecar_sha}; re-fetching" >&2
+		echo "  existing ${dest_file} has sha256 ${have_sha}, pin says ${ALPINE_ROOTFS_SHA256}; re-fetching" >&2
 	fi
 
 	mkdir -p "${dest_dir}"
@@ -507,14 +545,14 @@ fetch_alpine() {
 	trap 'rm -f "${tmp_file}"' RETURN
 
 	info "downloading ${ALPINE_RELEASE_URL}"
-	curl --fail --location --show-error --progress-bar --output "${tmp_file}" "${ALPINE_RELEASE_URL}" ||
-		fail "failed to download alpine minirootfs"
+	alpine_fetch "${ALPINE_RELEASE_PATH}" "${tmp_file}" ||
+		fail "failed to download alpine minirootfs from any mirror"
 
 	local got_sha
 	got_sha="$(sha256_of "${tmp_file}")"
-	[ "${got_sha}" = "${sidecar_sha}" ] ||
-		fail "alpine minirootfs sha256 mismatch: got ${got_sha}, sidecar says ${sidecar_sha} (possible corruption or upstream tamper)"
-	check "sha256 verified against Alpine CDN sidecar"
+	[ "${got_sha}" = "${ALPINE_ROOTFS_SHA256}" ] ||
+		fail "alpine minirootfs sha256 mismatch: got ${got_sha}, pinned ${ALPINE_ROOTFS_SHA256} (possible corruption or upstream tamper)"
+	check "sha256 verified against the pin in this script (and the Alpine sidecar)"
 
 	mv "${tmp_file}" "${dest_file}"
 	chmod 644 "${dest_file}"
@@ -526,10 +564,11 @@ Morbstack base rootfs provenance
 
 File: alpine-minirootfs.tar.gz
 Source: ${ALPINE_RELEASE_URL}
-sha256: ${sidecar_sha}
+sha256: ${ALPINE_ROOTFS_SHA256}
 
-Verification: sha256 fetched fresh from Alpine's own CDN sidecar
-(${ALPINE_SHA256_SIDECAR_URL}) and matched the locally computed hash.
+Verification: sha256 pinned in scripts/fetch-guest-assets.sh and matched the
+locally computed hash; the CDN sidecar (${ALPINE_SHA256_SIDECAR_URL}) was
+checked as a cross-check only.
 Alpine's "latest-stable" directory doesn't offer a permanently pinned
 version URL the way GitHub Releases / download.docker.com do, so this
 asset is sidecar-verified on every fetch rather than hash-pinned in
@@ -602,8 +641,8 @@ fetch_fsutils() {
 		info "downloading ${fname}"
 		local tmp
 		tmp="$(mktemp "${TMPDIR:-/tmp}/morbstack-apk.XXXXXX")"
-		curl --fail --location --show-error --silent --output "${tmp}" "${FSUTILS_APK_REPO_URL}/${fname}" ||
-			fail "failed to download ${fname}"
+		alpine_fetch "${FSUTILS_APK_REPO_PATH}/${fname}" "${tmp}" ||
+			fail "failed to download ${fname} from any Alpine mirror (Alpine drops superseded packages: run $(basename "$0") --update-fsutils-pins and re-pin)"
 
 		local got_sha
 		got_sha="$(sha256_of "${tmp}")"
@@ -642,9 +681,11 @@ fetch_docker_cli() {
 		# own LICENSE/NOTICE/sbom.spdx.json). Verify that exact member as
 		# well as its reported version so a same-version replacement cannot
 		# silently become the candidate for a signed release.
+		local have_version
 		if [ "${have_sha}" = "${CLI_SHA256}" ] \
-			&& "${dest_file}" --version 2>/dev/null | grep -q "version ${CLI_VERSION}"; then
-			check "docker CLI already present and verified: ${dest_file} ($(${dest_file} --version))"
+			&& have_version="$("${dest_file}" --version 2>/dev/null)" \
+			&& grep -Fq "version ${CLI_VERSION}" <<< "${have_version}"; then
+			check "docker CLI already present and verified: ${dest_file} (${have_version})"
 			return 0
 		fi
 		echo "  existing ${dest_file} did not match the pinned hash and version; re-fetching" >&2
@@ -1053,6 +1094,32 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Maintenance: print current name:version:sha256 pins for FSUTILS_APKS
+# ---------------------------------------------------------------------------
+
+update_fsutils_pins() {
+	require_cmd curl
+	require_cmd tar
+	local work index entry name ver tmp
+	work="$(mktemp -d "${TMPDIR:-/tmp}/morbstack-pins.XXXXXX")"
+	trap 'rm -rf "${work}"' RETURN
+	alpine_fetch "${FSUTILS_APK_REPO_PATH}/APKINDEX.tar.gz" "${work}/APKINDEX.tar.gz" ||
+		fail "could not download APKINDEX from any Alpine mirror"
+	tar -xzf "${work}/APKINDEX.tar.gz" -C "${work}" APKINDEX
+	index="${work}/APKINDEX"
+	echo "# paste over FSUTILS_APKS in scripts/fetch-guest-assets.sh (then review dist/apks/PROVENANCE.txt)"
+	for entry in ${FSUTILS_APKS}; do
+		name="$(echo "${entry}" | cut -d: -f1)"
+		ver="$(awk -v n="${name}" 'BEGIN{RS="";FS="\n"} {p="";v=""; for(i=1;i<=NF;i++){if($i ~ /^P:/)p=substr($i,3); if($i ~ /^V:/)v=substr($i,3)} if(p==n){print v; exit}}' "${index}")"
+		[ -n "${ver}" ] || fail "package ${name} is not in the current APKINDEX"
+		tmp="${work}/${name}.apk"
+		alpine_fetch "${FSUTILS_APK_REPO_PATH}/${name}-${ver}.apk" "${tmp}" ||
+			fail "failed to download ${name}-${ver}.apk"
+		echo "${name}:${ver}:$(sha256_of "${tmp}")"
+	done
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1128,6 +1195,10 @@ while [ $# -gt 0 ]; do
 	--k8s-only)
 		disable_all_fetches
 		DO_K8S=1
+		;;
+	--update-fsutils-pins)
+		update_fsutils_pins
+		exit 0
 		;;
 	-h | --help)
 		usage

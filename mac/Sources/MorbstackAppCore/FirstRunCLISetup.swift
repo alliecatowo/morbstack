@@ -156,7 +156,8 @@ final class FirstRunCLISetupModel {
         case .addToProfile:
             needsPathRegistration = true
         case .alreadyReachable, .preservesExistingDocker, .profileAlreadyManaged,
-             .skippedForHomeOverride, .unsupportedShell, .malformedExistingBlock:
+             .skippedForHomeOverride, .unsupportedShell, .malformedExistingBlock,
+             .unreadableProfile:
             needsPathRegistration = false
         }
         let needsContextRegistration: Bool
@@ -809,6 +810,8 @@ private extension MorbCliInstallation.PathRegistration {
             return "Not changed because this shell cannot be configured safely."
         case .malformedExistingBlock(let profile):
             return "Not changed: \(profile) contains a hand-edited Morbstack block."
+        case .unreadableProfile:
+            return "Not changed. " + (guidance ?? "")
         }
     }
 }

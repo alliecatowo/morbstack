@@ -65,7 +65,11 @@ The setup starts no VM and does not alter Docker data, credentials,
 Desktop client already first on PATH remains first by default; the explicitly
 consented `--make-default` option is required to put Morbstack's client ahead
 of it. Unsupported shells and a temporary `MORBSTACK_HOME` override are never
-silently written into a persistent profile.
+silently written into a persistent profile. A profile that exists but cannot be
+read as UTF-8 text (permissions, encoding, a directory, or a symlink to a
+missing file) is left byte-for-byte unchanged; the plan says why and how to add
+the PATH line by hand. When the block is added, the original bytes are kept, a
+symlinked profile stays a symlink, and the file keeps its permissions.
 
 When the person explicitly selects the `morbstack` context, the update keeps
 all unrelated `config.json` values, including inline registry `auths`, writes

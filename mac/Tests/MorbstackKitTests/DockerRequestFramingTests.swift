@@ -396,16 +396,25 @@ final class DockerFramedRelayTests: XCTestCase {
 
     private var toClose: [Int32] = []
     private var policy = RecordingPolicy()
+    private var watchdog: TestHangWatchdog?
+
+    /// Every wait in these socket-pair relay tests is bounded at 15s or less. Arming the
+    /// watchdog guarantees any real stall fails fast with the running test's name rather
+    /// than hanging the test runner (issue #51).
+    private static let hangBudget: TimeInterval = 120
 
     override func setUp() {
         super.setUp()
         policy = RecordingPolicy()
+        watchdog = TestHangWatchdog(testName: name, budget: Self.hangBudget)
     }
 
     override func tearDown() {
         for fd in toClose { close(fd) }
         toClose = []
         super.tearDown()
+        watchdog?.disarm()
+        watchdog = nil
     }
 
     private func makePair() throws -> (Int32, Int32) {
@@ -437,29 +446,28 @@ final class DockerFramedRelayTests: XCTestCase {
         return (clientOuter, guestOuter, relay, done)
     }
 
-    private func write(_ text: String, to fd: Int32) {
-        XCTAssertTrue(POSIXSocketSupport.writeAll(fd, Data(text.utf8)))
+    private func write(_ text: String, to fd: Int32, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(
+            BoundedTestSocketIO.writeAll(fd, Data(text.utf8)),
+            "timed out or failed writing \(text.utf8.count) bytes to fd \(fd)",
+            file: file, line: line)
     }
 
-    private func write(_ data: Data, to fd: Int32) {
-        XCTAssertTrue(POSIXSocketSupport.writeAll(fd, data))
+    private func write(_ data: Data, to fd: Int32, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(
+            BoundedTestSocketIO.writeAll(fd, data),
+            "timed out or failed writing \(data.count) bytes to fd \(fd)",
+            file: file, line: line)
     }
 
     private func readAvailable(_ fd: Int32, atLeast: Int, timeout: TimeInterval = 5) -> Data {
-        var out = Data()
-        let deadline = Date().addingTimeInterval(timeout)
-        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-        while out.count < atLeast, Date() < deadline {
-            var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let remaining = max(1, Int32((deadline.timeIntervalSinceNow * 1000).rounded(.up)))
-            guard withUnsafeMutablePointer(to: &poller, { poll($0, 1, remaining) }) > 0 else { break }
-            let count = buffer.withUnsafeMutableBytes { raw -> Int in
-                POSIXSocketSupport.readSome(fd, into: raw.baseAddress!, count: raw.count)
-            }
-            if count <= 0 { break }
-            out.append(contentsOf: buffer[0..<count])
-        }
-        return out
+        BoundedTestSocketIO.readAvailable(fd, atLeast: atLeast, timeout: timeout)
+    }
+
+    private func readEOF(
+        _ fd: Int32, timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line
+    ) -> Int {
+        BoundedTestSocketIO.readEOF(fd, timeout: timeout, file: file, line: line)
     }
 
     private static let ping = "GET /_ping HTTP/1.1\r\nHost: morbstack\r\n\r\n"
@@ -592,10 +600,7 @@ final class DockerFramedRelayTests: XCTestCase {
         write(stdin, to: wired.client)
         XCTAssertEqual(readAvailable(wired.guest, atLeast: stdin.count), stdin)
         shutdown(wired.client, SHUT_WR)
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(wired.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let eof = readEOF(wired.guest)
         XCTAssertEqual(eof, 0, "closing attach stdin must half-close only the Engine write side")
 
         let tail = Data([1, 0, 0, 0, 0, 0, 0, 5]) + Data("later".utf8)
@@ -634,10 +639,7 @@ final class DockerFramedRelayTests: XCTestCase {
             "the relay must neither decode nor discard Docker's stdout/stderr frames")
 
         shutdown(wired.client, SHUT_WR)
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(wired.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let eof = readEOF(wired.guest)
         XCTAssertEqual(eof, 0, "closing exec stdin must half-close only the Engine write side")
 
         let tail = Data([1, 0, 0, 0, 0, 0, 0, 5]) + Data("later".utf8)
@@ -812,10 +814,7 @@ final class DockerFramedRelayTests: XCTestCase {
         XCTAssertEqual(readAvailable(wired.client, atLeast: first.count), first)
 
         shutdown(wired.client, SHUT_WR)
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(wired.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let eof = readEOF(wired.guest)
         XCTAssertEqual(eof, 0, "cancelling docker events must close the Engine write side")
 
         shutdown(wired.guest, SHUT_WR)
@@ -877,10 +876,7 @@ final class DockerFramedRelayTests: XCTestCase {
         XCTAssertEqual(readAvailable(wired.client, atLeast: first.count), first)
 
         shutdown(wired.client, SHUT_WR)
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(wired.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let eof = readEOF(wired.guest)
         XCTAssertEqual(eof, 0, "cancelling docker pull must close the Engine write side")
 
         shutdown(wired.guest, SHUT_WR)
@@ -942,10 +938,7 @@ final class DockerFramedRelayTests: XCTestCase {
         XCTAssertEqual(readAvailable(wired.client, atLeast: first.count), first)
 
         shutdown(wired.client, SHUT_WR)
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(wired.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let eof = readEOF(wired.guest)
         XCTAssertEqual(eof, 0, "cancelling docker push must close the Engine write side")
 
         shutdown(wired.guest, SHUT_WR)
@@ -972,7 +965,7 @@ final class DockerFramedRelayTests: XCTestCase {
         build.append(body)
 
         DispatchQueue(label: "test.build-context-writer").async { [client = wired.client] in
-            _ = POSIXSocketSupport.writeAll(client, build)
+            _ = BoundedTestSocketIO.writeAll(client, build, timeout: 15)
         }
         XCTAssertEqual(
             readAvailable(wired.guest, atLeast: build.count, timeout: 15),
@@ -1023,10 +1016,7 @@ final class DockerFramedRelayTests: XCTestCase {
         XCTAssertEqual(readAvailable(wired.client, atLeast: first.count), first)
 
         shutdown(wired.client, SHUT_WR)
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(wired.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let eof = readEOF(wired.guest)
         XCTAssertEqual(eof, 0, "cancelling docker build must close the Engine write side")
 
         shutdown(wired.guest, SHUT_WR)
@@ -1056,7 +1046,7 @@ final class DockerFramedRelayTests: XCTestCase {
                 + "Transfer-Encoding: chunked\r\n\r\n").utf8)
             + archiveChunks
         DispatchQueue(label: "test.image-save-writer").async { [guest = wired.guest] in
-            _ = POSIXSocketSupport.writeAll(guest, saveResponse)
+            _ = BoundedTestSocketIO.writeAll(guest, saveResponse, timeout: 15)
         }
         XCTAssertEqual(
             readAvailable(wired.client, atLeast: saveResponse.count, timeout: 15),
@@ -1068,7 +1058,7 @@ final class DockerFramedRelayTests: XCTestCase {
                 + "Content-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\n\r\n").utf8)
         load.append(archiveChunks)
         DispatchQueue(label: "test.image-load-writer").async { [client = wired.client] in
-            _ = POSIXSocketSupport.writeAll(client, load)
+            _ = BoundedTestSocketIO.writeAll(client, load, timeout: 15)
         }
         XCTAssertEqual(
             readAvailable(wired.guest, atLeast: load.count, timeout: 15),
@@ -1116,10 +1106,7 @@ final class DockerFramedRelayTests: XCTestCase {
         XCTAssertEqual(readAvailable(wired.client, atLeast: first.count), first)
 
         shutdown(wired.client, SHUT_WR)
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(wired.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let eof = readEOF(wired.guest)
         XCTAssertEqual(eof, 0, "cancelling docker image load must close the Engine write side")
 
         shutdown(wired.guest, SHUT_WR)
@@ -1149,7 +1136,7 @@ final class DockerFramedRelayTests: XCTestCase {
                 + "Transfer-Encoding: chunked\r\n\r\n").utf8)
             + archiveChunks
         DispatchQueue(label: "test.container-export-writer").async { [guest = wired.guest] in
-            _ = POSIXSocketSupport.writeAll(guest, exportResponse)
+            _ = BoundedTestSocketIO.writeAll(guest, exportResponse, timeout: 15)
         }
         XCTAssertEqual(
             readAvailable(wired.client, atLeast: exportResponse.count, timeout: 15),
@@ -1163,7 +1150,7 @@ final class DockerFramedRelayTests: XCTestCase {
                 + "Transfer-Encoding: chunked\r\n\r\n").utf8)
         imageImport.append(archiveChunks)
         DispatchQueue(label: "test.image-import-writer").async { [client = wired.client] in
-            _ = POSIXSocketSupport.writeAll(client, imageImport)
+            _ = BoundedTestSocketIO.writeAll(client, imageImport, timeout: 15)
         }
         XCTAssertEqual(
             readAvailable(wired.guest, atLeast: imageImport.count, timeout: 15),
@@ -1211,10 +1198,7 @@ final class DockerFramedRelayTests: XCTestCase {
         XCTAssertEqual(readAvailable(exported.client, atLeast: firstTar.count), firstTar)
 
         shutdown(exported.client, SHUT_WR)
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let exportEOF = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(exported.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let exportEOF = readEOF(exported.guest)
         XCTAssertEqual(exportEOF, 0, "cancelling docker export must close the Engine write side")
         shutdown(exported.guest, SHUT_WR)
         wait(for: [exported.done], timeout: 10)
@@ -1235,9 +1219,7 @@ final class DockerFramedRelayTests: XCTestCase {
         XCTAssertEqual(readAvailable(imported.client, atLeast: firstProgress.count), firstProgress)
 
         shutdown(imported.client, SHUT_WR)
-        let importEOF = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(imported.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let importEOF = readEOF(imported.guest)
         XCTAssertEqual(importEOF, 0, "cancelling docker import must close the Engine write side")
         shutdown(imported.guest, SHUT_WR)
         wait(for: [imported.done], timeout: 10)
@@ -1267,10 +1249,7 @@ final class DockerFramedRelayTests: XCTestCase {
             "live stats samples and chunk delimiters must reach the client unchanged")
 
         shutdown(wired.client, SHUT_WR)
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(wired.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let eof = readEOF(wired.guest)
         XCTAssertEqual(eof, 0, "cancelling docker stats must close the Engine write side")
 
         shutdown(wired.guest, SHUT_WR)
@@ -1324,7 +1303,7 @@ final class DockerFramedRelayTests: XCTestCase {
 
         let writer = DispatchQueue(label: "test.writer")
         writer.async { [client = wired.client] in
-            _ = POSIXSocketSupport.writeAll(client, request)
+            _ = BoundedTestSocketIO.writeAll(client, request, timeout: 15)
         }
         let relayed = readAvailable(wired.guest, atLeast: request.count, timeout: 15)
         XCTAssertEqual(relayed.count, request.count)
@@ -1407,10 +1386,7 @@ final class DockerFramedRelayTests: XCTestCase {
         shutdown(wired.client, SHUT_WR)
 
         // The guest must observe EOF on its side...
-        var buffer = [UInt8](repeating: 0, count: 16)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(wired.guest, into: raw.baseAddress!, count: raw.count)
-        }
+        let eof = readEOF(wired.guest)
         XCTAssertEqual(eof, 0, "the half-close must propagate to the Engine")
 
         // ...and its response must still reach the client.
@@ -1438,7 +1414,7 @@ final class DockerFramedRelayTests: XCTestCase {
 
         let wired = try makeRelay()
         DispatchQueue(label: "test.large-create-writer").async { [client = wired.client] in
-            _ = POSIXSocketSupport.writeAll(client, request)
+            _ = BoundedTestSocketIO.writeAll(client, request, timeout: 15)
         }
         XCTAssertEqual(
             readAvailable(wired.guest, atLeast: request.count, timeout: 15),

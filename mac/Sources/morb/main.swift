@@ -298,9 +298,16 @@ func callDaemon(
         }
     }
 
-    // Poll for up to three seconds while the daemon binds its socket.
-    let deadline = Date().addingTimeInterval(3)
-    while Date() < deadline {
+    // Poll for up to three seconds while the daemon binds its socket, and keep
+    // waiting (up to two minutes) while a process holding the daemon lock is alive:
+    // a first launch after an update installs the runtime payload before it
+    // listens, and retrying would only race a second daemon against it.
+    let startedAt = Date()
+    while true {
+        let elapsed = Date().timeIntervalSince(startedAt)
+        if elapsed >= 3 && !(elapsed < 120 && FileLock.ownerAppearsAlive(path: MorbPaths.lockFile.path)) {
+            break
+        }
         if let response = try? UnixSocketClient.roundTrip(path: socketPath, request: request, timeout: timeout) {
             return compatibilityAwareResponse(response, for: request, socketPath: socketPath)
         }
@@ -1264,6 +1271,11 @@ case "install-cli":
             out("  PATH: not changed; this shell is not one Morbstack can configure safely.")
         case .malformedExistingBlock(let profile):
             out("  PATH: not changed; \(profile) has a hand-edited Morbstack marker block.")
+        case .unreadableProfile(let profile):
+            out("  PATH: not changed; \(profile) exists but could not be read as UTF-8 text.")
+            if let guidance = installPlan.pathRegistration.guidance {
+                out("        \(guidance)")
+            }
         }
         out("")
         switch installPlan.contextRegistration {
@@ -1350,6 +1362,8 @@ case "install-cli":
         case .skippedForHomeOverride: out("[--] PATH not persisted because MORBSTACK_HOME is overridden")
         case .unsupportedShell: out("[--] PATH not changed for this shell")
         case .malformedExistingBlock(let profile): out("[--] PATH not changed; inspect \(profile)")
+        case .unreadableProfile(let profile):
+            out("[--] PATH not changed; \(profile) could not be read as UTF-8 text and was left intact")
         }
         switch result.directSocket.state {
         case .correct:
