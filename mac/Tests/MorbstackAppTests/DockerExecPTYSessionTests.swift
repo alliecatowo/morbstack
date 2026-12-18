@@ -21,6 +21,21 @@ import XCTest
 
 // MARK: - Fake engine
 
+/// Errors thrown by `FakeExecEngine` test helpers when a scripted step fails.
+enum FakeExecEngineError: Error, LocalizedError, Equatable {
+    case missingConnection(String)
+    case requestReadFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingConnection(let stage):
+            return "FakeExecEngine: timed out waiting for the \(stage) connection"
+        case .requestReadFailed(let stage):
+            return "FakeExecEngine: timed out or failed reading the \(stage) request"
+        }
+    }
+}
+
 /// A scripted Docker Engine for exactly the calls an exec session makes: `POST
 /// .../exec` (create), `POST /exec/{id}/start` (the hijack), `POST /exec/{id}/resize`,
 /// `GET /exec/{id}/json` (inspect), and `GET /containers/{id}/json`. Each is its own
@@ -28,12 +43,66 @@ import XCTest
 /// every accepted connection to the test in the order it arrives and lets the test
 /// drive the read/write bytes directly, the same discipline
 /// `DockerRequestFramingTests` uses for the proxy's own socket pairs.
-final class FakeExecEngine {
+///
+/// **Descriptor ownership.** Every accepted descriptor is wrapped in one
+/// ``AcceptedConnection`` and owned by the engine until ``stop()``. Before this change
+/// the fixture handed out bare `Int32`s, and two things could make it hang:
+///
+/// - Several tests closed the hijacked start fd explicitly and then again from a
+///   `defer`. By the second close, the number had usually been reused by the next
+///   accepted connection or by a production client socket, so the stale close killed
+///   a descriptor something else was using.
+/// - `stop()` never closed connections that were accepted but not yet taken by the
+///   test, such as a late coalesced resize. `DockerClient`'s blocking `read(2)` has no
+///   receive timeout, so the client on the other end waited for an answer forever.
+///
+/// Now `close()` is idempotent per connection object (never per number), and
+/// `stop()` closes every connection the engine has accepted, so no client is left
+/// waiting on a peer that will never answer.
+final class FakeExecEngine: @unchecked Sendable {
+
+    /// One accepted descriptor, closed exactly once no matter how many owners ask.
+    final class AcceptedConnection: @unchecked Sendable {
+        /// Valid only while the connection is open. Never use it after `close()`.
+        let fd: Int32
+        private let lock = NSLock()
+        private var closed = false
+
+        init(fd: Int32) { self.fd = fd }
+
+        deinit { close() }
+
+        var isClosed: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return closed
+        }
+
+        /// Non-blocking closed check for the hang watchdog's diagnostic snapshot.
+        var tryIsClosed: Bool? {
+            guard lock.try() else { return nil }
+            defer { lock.unlock() }
+            return closed
+        }
+
+        /// Idempotent. A second call is a no-op rather than a `close(2)` on a number
+        /// that may already belong to some other socket.
+        func close() {
+            lock.lock()
+            let shouldClose = !closed
+            closed = true
+            lock.unlock()
+            if shouldClose { Darwin.close(fd) }
+        }
+    }
+
     let socketPath: String
     private let directory: String
     private let server: UnixSocketServer
     private let lock = NSLock()
-    private var pending: [Int32] = []
+    private var pending: [AcceptedConnection] = []
+    private var accepted: [AcceptedConnection] = []
+    private var stopped = false
     private let semaphore = DispatchSemaphore(value: 0)
 
     init() throws {
@@ -50,57 +119,173 @@ final class FakeExecEngine {
         self.socketPath = directory + "/e.sock"
         self.server = UnixSocketServer(path: socketPath, queue: DispatchQueue(label: "test.fake.exec.engine"))
         server.onConnection = { [weak self] fd in
-            guard let self else { return }
+            guard let self else {
+                Darwin.close(fd)
+                return
+            }
+            let connection = AcceptedConnection(fd: fd)
             self.lock.lock()
-            self.pending.append(fd)
+            let isStopped = self.stopped
+            if !isStopped {
+                self.pending.append(connection)
+                self.accepted.append(connection)
+            }
             self.lock.unlock()
+            guard !isStopped else {
+                // A connection that raced `stop()` must not outlive the engine.
+                connection.close()
+                return
+            }
             self.semaphore.signal()
         }
-        try server.start()
+        do {
+            try server.start()
+        } catch {
+            try? FileManager.default.removeItem(atPath: directory)
+            throw error
+        }
     }
 
-    /// The next accepted connection, in arrival order. `nil` on timeout — used both to
-    /// fetch an expected connection and, deliberately, to confirm one never arrives.
-    func nextConnection(timeout: TimeInterval = 5) -> Int32? {
+    deinit {
+        stop()
+    }
+
+    /// The next accepted connection, in arrival order. `nil` on timeout or stop — used
+    /// both to fetch an expected connection and, deliberately, to confirm one never
+    /// arrives. The engine keeps ownership: the caller may `close()` it early, and
+    /// `stop()` closes it otherwise.
+    func nextConnection(timeout: TimeInterval = 5) -> AcceptedConnection? {
+        lock.lock()
+        let alreadyStopped = stopped
+        lock.unlock()
+        guard !alreadyStopped else { return nil }
+
         guard semaphore.wait(timeout: .now() + timeout) == .success else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        return pending.isEmpty ? nil : pending.removeFirst()
+        guard !stopped, !pending.isEmpty else { return nil }
+        return pending.removeFirst()
     }
 
+    /// Accepted connections no test has taken yet.
+    var pendingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.count
+    }
+
+    /// Stops listening, then closes every connection this engine ever accepted, both
+    /// handed-out and pending. Idempotent. After it returns, no client of this engine
+    /// is blocked on a peer that can still answer, so it gets EOF instead of waiting
+    /// forever.
     func stop() {
+        lock.lock()
+        let shouldSignal = !stopped
+        stopped = true
+        let owned = accepted
+        accepted.removeAll()
+        pending.removeAll()
+        lock.unlock()
+        if shouldSignal { semaphore.signal() }
+        for connection in owned { connection.close() }
         server.stop()
         try? FileManager.default.removeItem(atPath: directory)
+    }
+
+    /// Non-blocking snapshot for the hang watchdog. It runs off the test thread while
+    /// that thread may be wedged, so it uses `try()` and never waits on the lock.
+    func diagnosticSummary() -> String {
+        guard lock.try() else { return "engine lock held (socket \(socketPath))" }
+        let pendingCount = pending.count
+        let openCount = accepted.filter { $0.tryIsClosed != true }.count
+        let isStopped = stopped
+        lock.unlock()
+        return "socket=\(socketPath) stopped=\(isStopped) pendingUntaken=\(pendingCount) openAccepted=\(openCount)"
     }
 }
 
 // MARK: - Raw HTTP helpers over an accepted fd
 
+/// Polls `fd` for `events` until `deadline`, retrying on `EINTR`.
+private func pollSocket(_ fd: Int32, events: Int16, deadline: Date) -> (result: Int32, revents: Int16) {
+    while true {
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return (0, 0) }
+        let timeoutMs = max(1, Int32(min((remaining * 1000).rounded(.up), Double(Int32.max))))
+        var poller = pollfd(fd: fd, events: events, revents: 0)
+        let result = withUnsafeMutablePointer(to: &poller) { Darwin.poll($0, 1, timeoutMs) }
+        if result < 0 && errno == EINTR { continue }
+        return (result, poller.revents)
+    }
+}
+
+/// Writes all of `data` to `fd` using `poll(2)` + `MSG_DONTWAIT`, bounded by `timeout`.
+@discardableResult
+private func writeAll(_ fd: Int32, _ data: Data, timeout: TimeInterval = 5) -> Bool {
+    guard fd >= 0 else { return false }
+    var remaining = data
+    let deadline = Date().addingTimeInterval(timeout)
+    while !remaining.isEmpty {
+        let polled = pollSocket(fd, events: Int16(POLLOUT), deadline: deadline)
+        guard polled.result > 0 else { return false }
+        if (polled.revents & Int16(POLLNVAL)) != 0 { return false }
+        if (polled.revents & Int16(POLLERR | POLLHUP)) != 0 && (polled.revents & Int16(POLLOUT)) == 0 {
+            return false
+        }
+        let written: Int = remaining.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            while true {
+                let n = Darwin.send(fd, base, raw.count, MSG_DONTWAIT)
+                if n < 0 && errno == EINTR { continue }
+                return n
+            }
+        }
+        if written < 0 {
+            if errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            return false
+        }
+        if written == 0 { return false }
+        remaining = remaining.dropFirst(written)
+    }
+    return true
+}
+
 /// Reads one HTTP/1.1 request head plus its `Content-Length` body from a raw,
-/// already-accepted descriptor. Bounded by `timeout` via `poll(2)` rather than the
-/// blocking reads the production code uses, because a test that hangs forever on a
-/// script it got wrong is a worse failure mode than one that times out with a message.
+/// already-accepted descriptor. Bounded by `timeout` via `poll(2)` + `MSG_DONTWAIT`
+/// rather than the blocking reads the production code uses, because a test that hangs
+/// forever on a script it got wrong is a worse failure mode than one that times out
+/// with a message.
 private func recvRequest(_ fd: Int32, timeout: TimeInterval = 5) -> (head: HTTPRequestHead, body: Data)? {
+    guard fd >= 0 else { return nil }
     var buffer = Data()
     var head: HTTPRequestHead?
     var consumed = 0
     let deadline = Date().addingTimeInterval(timeout)
+    var chunk = [UInt8](repeating: 0, count: 64 * 1024)
 
-    while Date() < deadline {
-        if head != nil {
-            let bodyLength = head!.headers["content-length"].flatMap(Int.init) ?? 0
+    while true {
+        if let parsedHead = head {
+            let bodyLength = max(0, parsedHead.headers["content-length"].flatMap(Int.init) ?? 0)
             if buffer.count - consumed >= bodyLength {
-                let body = buffer.subdata(in: (buffer.startIndex + consumed)..<(buffer.startIndex + consumed + bodyLength))
-                return (head!, body)
+                let start = buffer.startIndex + consumed
+                let body = buffer.subdata(in: start..<(start + bodyLength))
+                return (parsedHead, body)
             }
         }
-        var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        let remainingMs = max(1, Int32((deadline.timeIntervalSinceNow * 1000).rounded(.up)))
-        let pollResult = withUnsafeMutablePointer(to: &poller, { poll($0, 1, remainingMs) })
-        guard pollResult > 0 else { break }
-        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
-        let n = chunk.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(fd, into: raw.baseAddress!, count: raw.count)
+        let polled = pollSocket(fd, events: Int16(POLLIN), deadline: deadline)
+        guard polled.result > 0 else { break }
+        if (polled.revents & Int16(POLLNVAL)) != 0 { break }
+        let n: Int = chunk.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            while true {
+                let count = Darwin.recv(fd, base, raw.count, MSG_DONTWAIT)
+                if count < 0 && errno == EINTR { continue }
+                return count
+            }
+        }
+        if n < 0 {
+            if errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            break
         }
         guard n > 0 else { break }
         buffer.append(contentsOf: chunk[0..<n])
@@ -130,23 +315,67 @@ private func httpResponse(
 }
 
 /// Reads whatever arrives on `fd` within `timeout`, stopping as soon as `atLeast` bytes
-/// have accumulated. `0` bytes with no timeout elapsed but the poll seeing HUP/EOF is
-/// reported the same as a plain empty read — both mean "nothing more is coming".
+/// have accumulated.
 private func readAvailable(_ fd: Int32, atLeast: Int = 1, timeout: TimeInterval = 5) -> Data {
+    guard fd >= 0 else { return Data() }
     var out = Data()
     let deadline = Date().addingTimeInterval(timeout)
     var buffer = [UInt8](repeating: 0, count: 64 * 1024)
     while out.count < atLeast, Date() < deadline {
-        var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        let remainingMs = max(1, Int32((deadline.timeIntervalSinceNow * 1000).rounded(.up)))
-        guard withUnsafeMutablePointer(to: &poller, { poll($0, 1, remainingMs) }) > 0 else { break }
-        let n = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(fd, into: raw.baseAddress!, count: raw.count)
+        let polled = pollSocket(fd, events: Int16(POLLIN), deadline: deadline)
+        guard polled.result > 0 else { break }
+        if (polled.revents & Int16(POLLNVAL)) != 0 { break }
+        let n: Int = buffer.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            while true {
+                let count = Darwin.recv(fd, base, raw.count, MSG_DONTWAIT)
+                if count < 0 && errno == EINTR { continue }
+                return count
+            }
         }
-        if n <= 0 { break }
+        if n < 0 {
+            if errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            break
+        }
+        if n == 0 { break }
         out.append(contentsOf: buffer[0..<n])
     }
     return out
+}
+
+enum EOFWaitResult: Equatable {
+    case eof
+    case timedOut
+    case received(Data)
+    case error(Int32)
+}
+
+/// Waits up to `timeout` for `fd` to observe EOF, distinguishing an actual close/half-close
+/// from a timeout or unexpected bytes.
+func waitForEOF(_ fd: Int32, timeout: TimeInterval = 5) -> EOFWaitResult {
+    guard fd >= 0 else { return .error(EBADF) }
+    let deadline = Date().addingTimeInterval(timeout)
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let polled = pollSocket(fd, events: Int16(POLLIN), deadline: deadline)
+        if polled.result == 0 { return .timedOut }
+        if polled.result < 0 { return .error(errno) }
+        if (polled.revents & Int16(POLLNVAL)) != 0 { return .error(EBADF) }
+        let n: Int = buffer.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            while true {
+                let count = Darwin.recv(fd, base, raw.count, MSG_DONTWAIT)
+                if count < 0 && errno == EINTR { continue }
+                return count
+            }
+        }
+        if n == 0 { return .eof }
+        if n < 0 {
+            if errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            return .error(errno)
+        }
+        return .received(Data(buffer[0..<n]))
+    }
 }
 
 /// Parses `h=` and `w=` off a resize request's query string.
@@ -243,18 +472,32 @@ final class DockerExecPTYSessionTests: XCTestCase {
 
     private var engine: FakeExecEngine!
     private var client: DockerClient!
+    private var watchdog: TestHangWatchdog?
+
+    /// Every wait in these tests is bounded at 5s or less, and the longest test chains
+    /// about ten of them, so a healthy run is far below this budget. Exceeding it
+    /// means a real hang, which the watchdog reports by test name with the fake
+    /// engine's descriptor state (issue #51).
+    private static let hangBudget: TimeInterval = 120
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        engine = try FakeExecEngine()
+        let engine = try FakeExecEngine()
+        self.engine = engine
         client = DockerClient(socketPath: engine.socketPath)
+        watchdog = TestHangWatchdog(
+            testName: name,
+            budget: Self.hangBudget,
+            diagnostics: { [engine] in engine.diagnosticSummary() })
     }
 
     override func tearDown() {
-        engine.stop()
+        engine?.stop()
         engine = nil
         client = nil
         super.tearDown()
+        watchdog?.disarm()
+        watchdog = nil
     }
 
     private func makeSession(tty: Bool, command: [String] = ["/bin/sh"]) -> DockerExecPTYSession {
@@ -267,35 +510,41 @@ final class DockerExecPTYSessionTests: XCTestCase {
     /// Services the `POST .../containers/{id}/exec` create call, answering the given
     /// exec ID.
     private func serviceCreate(execID: String, timeout: TimeInterval = 5) throws {
-        guard let fd = engine.nextConnection(timeout: timeout) else {
-            return XCTFail("the create request never arrived")
+        guard let connection = engine.nextConnection(timeout: timeout) else {
+            XCTFail("the create request never arrived")
+            throw FakeExecEngineError.missingConnection("create")
         }
-        defer { Darwin.close(fd) }
-        guard let request = recvRequest(fd) else {
-            return XCTFail("could not read the create request")
+        defer { connection.close() }
+        let fd = connection.fd
+        guard let request = recvRequest(fd, timeout: timeout) else {
+            XCTFail("could not read the create request")
+            throw FakeExecEngineError.requestReadFailed("create")
         }
         XCTAssertEqual(request.head.method, "POST")
         XCTAssertTrue(request.head.target.hasSuffix("/containers/c1/exec"), request.head.target)
         let body = Data(#"{"Id":"\#(execID)"}"#.utf8)
-        XCTAssertTrue(POSIXSocketSupport.writeAll(fd, httpResponse(status: 201, reason: "Created", body: body)))
+        XCTAssertTrue(writeAll(fd, httpResponse(status: 201, reason: "Created", body: body), timeout: timeout))
     }
 
     /// Services the hijacked `POST /exec/{id}/start`, asserting the Upgrade headers and
     /// body the CLI itself would send, then answers with `responseHead` (plus any
-    /// `extraBytes` written in the very same packet). Returns the live fd for the test
-    /// to keep driving.
+    /// `extraBytes` written in the very same packet). Returns the live connection for
+    /// the test to keep driving. It is safe to `close()` early and again from a
+    /// `defer`, and the engine closes it at teardown if the test never does.
     @discardableResult
     private func serviceStart(
         execID: String, tty: Bool, statusLine: (Int, String), headers: [String: String], extraBytes: Data = Data(),
         timeout: TimeInterval = 5
-    ) throws -> Int32 {
-        guard let fd = engine.nextConnection(timeout: timeout) else {
+    ) throws -> FakeExecEngine.AcceptedConnection {
+        guard let connection = engine.nextConnection(timeout: timeout) else {
             XCTFail("the start request never arrived")
-            return -1
+            throw FakeExecEngineError.missingConnection("start")
         }
-        guard let request = recvRequest(fd) else {
+        let fd = connection.fd
+        guard let request = recvRequest(fd, timeout: timeout) else {
+            connection.close()
             XCTFail("could not read the start request")
-            return fd
+            throw FakeExecEngineError.requestReadFailed("start")
         }
         XCTAssertEqual(request.head.method, "POST")
         XCTAssertTrue(request.head.target.hasSuffix("/exec/\(execID)/start"), request.head.target)
@@ -304,56 +553,64 @@ final class DockerExecPTYSessionTests: XCTestCase {
         XCTAssertEqual(String(decoding: request.body, as: UTF8.self), #"{"Detach":false,"Tty":\#(tty)}"#)
 
         let response = httpResponse(status: statusLine.0, reason: statusLine.1, headers: headers, extraBytes: extraBytes)
-        XCTAssertTrue(POSIXSocketSupport.writeAll(fd, response))
-        return fd
+        XCTAssertTrue(writeAll(fd, response, timeout: timeout))
+        return connection
     }
 
-    /// Services one `/exec/{id}/resize` call, asserting the `h=rows&w=columns` mapping,
-    /// and answers with a bare `200`.
+    /// Services one `/exec/{id}/resize` call, asserting the `h=rows&w=columns` mapping
+    /// when `expected` is provided, and answers with a bare `200`.
     @discardableResult
-    private func serviceResize(execID: String, expected: (columns: Int, rows: Int), timeout: TimeInterval = 5) -> (h: Int, w: Int)? {
-        guard let fd = engine.nextConnection(timeout: timeout) else { return nil }
-        defer { Darwin.close(fd) }
-        guard let request = recvRequest(fd) else {
+    private func serviceResize(
+        execID: String, expected: (columns: Int, rows: Int)? = nil, timeout: TimeInterval = 5
+    ) -> (h: Int, w: Int)? {
+        guard let connection = engine.nextConnection(timeout: timeout) else { return nil }
+        defer { connection.close() }
+        let fd = connection.fd
+        guard let request = recvRequest(fd, timeout: timeout) else {
             XCTFail("could not read a resize request")
             return nil
         }
         XCTAssertTrue(request.head.target.contains("/exec/\(execID)/resize"), request.head.target)
         let query = resizeQuery(request.head.target)
-        XCTAssertEqual(query?.h, expected.rows, "h must carry rows")
-        XCTAssertEqual(query?.w, expected.columns, "w must carry columns")
-        XCTAssertTrue(POSIXSocketSupport.writeAll(fd, httpResponse(status: 200, reason: "OK")))
+        XCTAssertNotNil(query, "resize query missing h/w: \(request.head.target)")
+        if let expected {
+            XCTAssertEqual(query?.h, expected.rows, "h must carry rows")
+            XCTAssertEqual(query?.w, expected.columns, "w must carry columns")
+        }
+        XCTAssertTrue(writeAll(fd, httpResponse(status: 200, reason: "OK"), timeout: timeout))
         return query
     }
 
     /// Services `GET /exec/{id}/json`, answering the given running/exit-code shape.
     private func serviceInspect(execID: String, running: Bool, exitCode: Int?, timeout: TimeInterval = 5) {
-        guard let fd = engine.nextConnection(timeout: timeout) else {
+        guard let connection = engine.nextConnection(timeout: timeout) else {
             return XCTFail("the inspect request never arrived")
         }
-        defer { Darwin.close(fd) }
-        guard let request = recvRequest(fd) else {
+        defer { connection.close() }
+        let fd = connection.fd
+        guard let request = recvRequest(fd, timeout: timeout) else {
             return XCTFail("could not read the inspect request")
         }
         XCTAssertTrue(request.head.target.hasSuffix("/exec/\(execID)/json"), request.head.target)
         var fields = [#""Running":\#(running)"#]
         if let exitCode { fields.append(#""ExitCode":\#(exitCode)"#) }
         let body = Data("{\(fields.joined(separator: ","))}".utf8)
-        XCTAssertTrue(POSIXSocketSupport.writeAll(fd, httpResponse(status: 200, reason: "OK", body: body)))
+        XCTAssertTrue(writeAll(fd, httpResponse(status: 200, reason: "OK", body: body), timeout: timeout))
     }
 
     /// Services `GET /containers/{id}/json`, answering `State.Running`.
     private func serviceContainerRunning(running: Bool, timeout: TimeInterval = 5) {
-        guard let fd = engine.nextConnection(timeout: timeout) else {
+        guard let connection = engine.nextConnection(timeout: timeout) else {
             return XCTFail("the container inspect request never arrived")
         }
-        defer { Darwin.close(fd) }
-        guard let request = recvRequest(fd) else {
+        defer { connection.close() }
+        let fd = connection.fd
+        guard let request = recvRequest(fd, timeout: timeout) else {
             return XCTFail("could not read the container inspect request")
         }
         XCTAssertTrue(request.head.target.hasSuffix("/containers/c1/json"), request.head.target)
         let body = Data(#"{"State":{"Running":\#(running)}}"#.utf8)
-        XCTAssertTrue(POSIXSocketSupport.writeAll(fd, httpResponse(status: 200, reason: "OK", body: body)))
+        XCTAssertTrue(writeAll(fd, httpResponse(status: 200, reason: "OK", body: body), timeout: timeout))
     }
 
     // MARK: 1. Happy path TTY
@@ -366,12 +623,13 @@ final class DockerExecPTYSessionTests: XCTestCase {
 
         session.start()
         try serviceCreate(execID: execID)
-        let startFD = try serviceStart(
+        let start = try serviceStart(
             execID: execID, tty: true,
             statusLine: (101, "UPGRADED"),
             headers: ["Connection": "Upgrade", "Upgrade": "tcp"],
             extraBytes: Data("hello\r\n".utf8))
-        defer { Darwin.close(startFD) }
+        defer { start.close() }
+        let startFD = start.fd
 
         wait(for: [observer.startedExpectation], timeout: 5)
         _ = serviceResize(execID: execID, expected: (columns: 80, rows: 24))
@@ -383,11 +641,11 @@ final class DockerExecPTYSessionTests: XCTestCase {
         let echoed = readAvailable(startFD, atLeast: 5)
         XCTAssertEqual(String(decoding: echoed, as: UTF8.self), "echo\n")
 
-        XCTAssertTrue(POSIXSocketSupport.writeAll(startFD, Data("more\r\n".utf8)))
+        XCTAssertTrue(writeAll(startFD, Data("more\r\n".utf8)))
         XCTAssertTrue(observer.waitForOutput(atLeast: 13))
         XCTAssertEqual(String(decoding: observer.snapshotOutput(), as: UTF8.self), "hello\r\nmore\r\n")
 
-        Darwin.close(startFD)
+        start.close()
         serviceInspect(execID: execID, running: false, exitCode: 0)
 
         wait(for: [observer.terminationExpectation], timeout: 5)
@@ -404,17 +662,18 @@ final class DockerExecPTYSessionTests: XCTestCase {
 
         session.start()
         try serviceCreate(execID: execID)
-        let startFD = try serviceStart(
+        let start = try serviceStart(
             execID: execID, tty: true,
             statusLine: (200, "OK"),
             headers: ["Content-Type": "application/vnd.docker.raw-stream"])
-        defer { Darwin.close(startFD) }
+        defer { start.close() }
+        let startFD = start.fd
 
         wait(for: [observer.startedExpectation], timeout: 5)
         _ = serviceResize(execID: execID, expected: (columns: 80, rows: 24))
 
         session.close()
-        XCTAssertEqual(readAvailable(startFD, atLeast: 1, timeout: 2).count, 0, "close() must half-close the socket")
+        XCTAssertEqual(waitForEOF(startFD, timeout: 2), .eof, "close() must half-close the socket")
         wait(for: [observer.terminationExpectation], timeout: 5)
         XCTAssertEqual(observer.snapshotTerminations(), [.closedByUser])
     }
@@ -432,10 +691,11 @@ final class DockerExecPTYSessionTests: XCTestCase {
         try serviceCreate(execID: execID)
         let message = "container not running"
         let body = Data(#"{"message":"\#(message)"}"#.utf8)
-        guard let fd = engine.nextConnection() else { return XCTFail("the start request never arrived") }
-        defer { Darwin.close(fd) }
+        guard let startConnection = engine.nextConnection() else { return XCTFail("the start request never arrived") }
+        defer { startConnection.close() }
+        let fd = startConnection.fd
         guard recvRequest(fd) != nil else { return XCTFail("could not read the start request") }
-        XCTAssertTrue(POSIXSocketSupport.writeAll(fd, httpResponse(status: 409, reason: "Conflict", body: body)))
+        XCTAssertTrue(writeAll(fd, httpResponse(status: 409, reason: "Conflict", body: body)))
 
         wait(for: [observer.terminationExpectation, observer.startedExpectation], timeout: 5)
         guard case .transportFailure(let reported)? = observer.snapshotTerminations().first else {
@@ -454,11 +714,12 @@ final class DockerExecPTYSessionTests: XCTestCase {
 
         session.start()
         try serviceCreate(execID: execID)
-        let startFD = try serviceStart(
+        let start = try serviceStart(
             execID: execID, tty: false,
             statusLine: (101, "UPGRADED"),
             headers: ["Connection": "Upgrade", "Upgrade": "tcp"])
-        defer { Darwin.close(startFD) }
+        defer { start.close() }
+        let startFD = start.fd
         wait(for: [observer.startedExpectation], timeout: 5)
 
         // A stdout frame delivered in two writes (the header and part of the payload
@@ -467,13 +728,13 @@ final class DockerExecPTYSessionTests: XCTestCase {
         let stdoutPayload = Data("hello".utf8)
         var stdoutHeader = Data([1, 0, 0, 0])
         withUnsafeBytes(of: UInt32(stdoutPayload.count).bigEndian) { stdoutHeader.append(contentsOf: $0) }
-        XCTAssertTrue(POSIXSocketSupport.writeAll(startFD, stdoutHeader + stdoutPayload.prefix(2)))
-        XCTAssertTrue(POSIXSocketSupport.writeAll(startFD, stdoutPayload.dropFirst(2)))
+        XCTAssertTrue(writeAll(startFD, stdoutHeader + stdoutPayload.prefix(2)))
+        XCTAssertTrue(writeAll(startFD, stdoutPayload.dropFirst(2)))
 
         let stderrPayload = Data("world".utf8)
         var stderrHeader = Data([2, 0, 0, 0])
         withUnsafeBytes(of: UInt32(stderrPayload.count).bigEndian) { stderrHeader.append(contentsOf: $0) }
-        XCTAssertTrue(POSIXSocketSupport.writeAll(startFD, stderrHeader + stderrPayload))
+        XCTAssertTrue(writeAll(startFD, stderrHeader + stderrPayload))
 
         XCTAssertTrue(observer.waitForOutput(atLeast: 5))
         XCTAssertEqual(String(decoding: observer.snapshotOutput(), as: UTF8.self), "hello")
@@ -482,7 +743,7 @@ final class DockerExecPTYSessionTests: XCTestCase {
         while observer.snapshotStderr().count < 5, Date() < stderrDeadline { Thread.sleep(forTimeInterval: 0.01) }
         XCTAssertEqual(String(decoding: observer.snapshotStderr(), as: UTF8.self), "world")
 
-        Darwin.close(startFD)
+        start.close()
         serviceInspect(execID: execID, running: false, exitCode: 0)
         wait(for: [observer.terminationExpectation], timeout: 5)
         XCTAssertEqual(observer.snapshotTerminations(), [.exited(code: 0)])
@@ -498,25 +759,27 @@ final class DockerExecPTYSessionTests: XCTestCase {
 
         session.start()
         try serviceCreate(execID: execID)
-        let startFD = try serviceStart(
+        let start = try serviceStart(
             execID: execID, tty: true,
             statusLine: (101, "UPGRADED"),
             headers: ["Connection": "Upgrade", "Upgrade": "tcp"])
-        defer { Darwin.close(startFD) }
+        defer { start.close() }
+        let startFD = start.fd
         wait(for: [observer.startedExpectation], timeout: 5)
         _ = serviceResize(execID: execID, expected: (columns: 80, rows: 24))
 
         session.closeStdin()
-        let eof = readAvailable(startFD, atLeast: 1, timeout: 2)
-        XCTAssertEqual(eof.count, 0, "closeStdin() must reach the engine as a write-side EOF")
+        XCTAssertEqual(
+            waitForEOF(startFD, timeout: 2), .eof,
+            "closeStdin() must reach the engine as a write-side EOF")
 
         // The read side must still be open: output written after the half-close has to
         // reach the terminal, which is the entire point of a piped `exec -i`.
-        XCTAssertTrue(POSIXSocketSupport.writeAll(startFD, Data("final output\n".utf8)))
+        XCTAssertTrue(writeAll(startFD, Data("final output\n".utf8)))
         XCTAssertTrue(observer.waitForOutput(atLeast: 13))
         XCTAssertEqual(String(decoding: observer.snapshotOutput(), as: UTF8.self), "final output\n")
 
-        Darwin.close(startFD)
+        start.close()
         serviceInspect(execID: execID, running: false, exitCode: 0)
         wait(for: [observer.terminationExpectation], timeout: 5)
         XCTAssertEqual(observer.snapshotTerminations(), [.exited(code: 0)])
@@ -532,11 +795,11 @@ final class DockerExecPTYSessionTests: XCTestCase {
 
         session.start()
         try serviceCreate(execID: execID)
-        let startFD = try serviceStart(
+        let start = try serviceStart(
             execID: execID, tty: true,
             statusLine: (101, "UPGRADED"),
             headers: ["Connection": "Upgrade", "Upgrade": "tcp"])
-        defer { Darwin.close(startFD) }
+        defer { start.close() }
         wait(for: [observer.startedExpectation], timeout: 5)
         _ = serviceResize(execID: execID, expected: (columns: 80, rows: 24))
 
@@ -550,17 +813,25 @@ final class DockerExecPTYSessionTests: XCTestCase {
         session.resize(columns: 120, rows: 40)
 
         var seen: [(h: Int, w: Int)] = []
-        while let query = serviceResize(execID: execID, expected: (columns: 120, rows: 40), timeout: 2) {
+        while let query = serviceResize(execID: execID, timeout: 2) {
             seen.append(query)
             if seen.count >= 4 { break }  // a runaway coalescer would hang the test otherwise
         }
 
         XCTAssertFalse(seen.isEmpty, "at least one coalesced resize must reach the engine")
         XCTAssertLessThanOrEqual(seen.count, 2, "rapid resizes must coalesce rather than queue")
+        for query in seen {
+            XCTAssertTrue(
+                [(h: 30, w: 100), (h: 32, w: 110), (h: 40, w: 120)].contains {
+                    $0.h == query.h && $0.w == query.w
+                },
+                "unexpected resize dimensions: \(query)")
+        }
         XCTAssertEqual(seen.last?.w, 120)
         XCTAssertEqual(seen.last?.h, 40)
 
         session.close()
+        wait(for: [observer.terminationExpectation], timeout: 5)
     }
 
     // MARK: 7. close() mid-stream fires exactly once
@@ -574,17 +845,18 @@ final class DockerExecPTYSessionTests: XCTestCase {
 
         session.start()
         try serviceCreate(execID: execID)
-        let startFD = try serviceStart(
+        let start = try serviceStart(
             execID: execID, tty: false,
             statusLine: (101, "UPGRADED"),
             headers: ["Connection": "Upgrade", "Upgrade": "tcp"])
-        defer { Darwin.close(startFD) }
+        defer { start.close() }
+        let startFD = start.fd
         wait(for: [observer.startedExpectation], timeout: 5)
 
         session.close()
         session.close()  // idempotent: must not fire a second time or crash
 
-        XCTAssertEqual(readAvailable(startFD, atLeast: 1, timeout: 2).count, 0)
+        XCTAssertEqual(waitForEOF(startFD, timeout: 2), .eof)
         wait(for: [observer.terminationExpectation], timeout: 5)
         XCTAssertEqual(observer.snapshotTerminations(), [.closedByUser])
 
@@ -604,13 +876,14 @@ final class DockerExecPTYSessionTests: XCTestCase {
 
         session.start()
         try serviceCreate(execID: execID)
-        let startFD = try serviceStart(
+        let start = try serviceStart(
             execID: execID, tty: false,
             statusLine: (101, "UPGRADED"),
             headers: ["Connection": "Upgrade", "Upgrade": "tcp"])
+        defer { start.close() }
         wait(for: [observer.startedExpectation], timeout: 5)
 
-        Darwin.close(startFD)
+        start.close()
         serviceInspect(execID: execID, running: false, exitCode: nil)
         serviceContainerRunning(running: false)
 

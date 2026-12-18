@@ -3,6 +3,7 @@
 
 import Darwin
 import Dispatch
+import Foundation
 import XCTest
 
 @testable import MorbstackKit
@@ -20,12 +21,21 @@ import XCTest
 /// connection on one side and a vsock connection to the guest on the other.
 final class RelayTests: XCTestCase {
 
+    private static let hangBudget: TimeInterval = 120
     private var toClose: [Int32] = []
+    private var watchdog: TestHangWatchdog?
+
+    override func setUp() {
+        super.setUp()
+        watchdog = TestHangWatchdog(testName: name, budget: Self.hangBudget)
+    }
 
     override func tearDown() {
         for fd in toClose { close(fd) }
         toClose = []
         super.tearDown()
+        watchdog?.disarm()
+        watchdog = nil
     }
 
     /// Returns a connected pair of stream sockets.
@@ -37,20 +47,6 @@ final class RelayTests: XCTestCase {
         POSIXSocketSupport.suppressSIGPIPE(fds[0])
         POSIXSocketSupport.suppressSIGPIPE(fds[1])
         return (fds[0], fds[1])
-    }
-
-    /// Reads from `fd` until EOF or `limit` bytes, whichever comes first.
-    private func readUntilEOF(_ fd: Int32, limit: Int) -> Data {
-        var out = Data()
-        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-        while out.count < limit {
-            let n = buffer.withUnsafeMutableBytes { raw -> Int in
-                POSIXSocketSupport.readSome(fd, into: raw.baseAddress!, count: raw.count)
-            }
-            if n <= 0 { break }
-            out.append(contentsOf: buffer[0..<n])
-        }
-        return out
     }
 
     /// A large response written just before the peer closes must arrive whole.
@@ -75,12 +71,14 @@ final class RelayTests: XCTestCase {
         let payloadSize = 1 << 20
         let payload = Data(repeating: 0x5A, count: payloadSize)
 
+        let writerDone = expectation(description: "writer finished")
         DispatchQueue.global().async {
-            _ = POSIXSocketSupport.writeAll(guestOuter, payload)
+            _ = BoundedTestSocketIO.writeAll(guestOuter, payload, timeout: 15)
             close(guestOuter)
+            writerDone.fulfill()
         }
 
-        let received = readUntilEOF(clientOuter, limit: payloadSize)
+        let received = BoundedTestSocketIO.readAvailable(clientOuter, atLeast: payloadSize, timeout: 15)
         XCTAssertEqual(received.count, payloadSize, "the relay truncated the response")
         XCTAssertEqual(received, payload)
 
@@ -88,7 +86,7 @@ final class RelayTests: XCTestCase {
         // completes the teardown.
         close(clientOuter)
         toClose.removeAll { $0 == clientOuter }
-        wait(for: [finished], timeout: 5)
+        wait(for: [writerDone, finished], timeout: 10)
     }
 
     /// A shutdown in one direction must not kill the other direction.
@@ -105,24 +103,19 @@ final class RelayTests: XCTestCase {
         relay.start()
 
         // Client sends its request, then signals "no more input from me".
-        XCTAssertTrue(POSIXSocketSupport.writeAll(clientOuter, Data("GET /_ping\n".utf8)))
+        XCTAssertTrue(BoundedTestSocketIO.writeAll(clientOuter, Data("GET /_ping\n".utf8), timeout: 5))
         XCTAssertEqual(shutdown(clientOuter, SHUT_WR), 0)
 
         // The guest sees the request followed by a clean EOF.
-        var buffer = [UInt8](repeating: 0, count: 256)
-        let requestLength = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(guestOuter, into: raw.baseAddress!, count: 11)
-        }
-        XCTAssertEqual(requestLength, 11)
-        let eof = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(guestOuter, into: raw.baseAddress!, count: raw.count)
-        }
+        let request = BoundedTestSocketIO.readAvailable(guestOuter, atLeast: 11, timeout: 5)
+        XCTAssertEqual(request.count, 11)
+        let eof = BoundedTestSocketIO.readEOF(guestOuter, timeout: 5)
         XCTAssertEqual(eof, 0, "the relay should have half-closed the guest's write side")
 
         // Crucially, the guest can still answer: the reverse direction is untouched.
         let response = Data("HTTP/1.1 200 OK\r\n\r\nOK".utf8)
-        XCTAssertTrue(POSIXSocketSupport.writeAll(guestOuter, response))
-        let received = readUntilEOF(clientOuter, limit: response.count)
+        XCTAssertTrue(BoundedTestSocketIO.writeAll(guestOuter, response, timeout: 5))
+        let received = BoundedTestSocketIO.readAvailable(clientOuter, atLeast: response.count, timeout: 5)
         XCTAssertEqual(received, response)
 
         // Closing the guest end retires the second half and finishes the relay.
@@ -155,17 +148,12 @@ final class RelayTests: XCTestCase {
         relay.start()
 
         let payload = Data("HTTP/1.1 200 OK\r\n\r\nhi".utf8)
-        XCTAssertTrue(POSIXSocketSupport.writeAll(guestOuter, payload))
+        XCTAssertTrue(BoundedTestSocketIO.writeAll(guestOuter, payload, timeout: 5))
         close(guestOuter)
 
-        let sawEOF = expectation(description: "client saw EOF")
-        var received = Data()
-        DispatchQueue.global().async {
-            received = self.readUntilEOF(clientOuter, limit: 1 << 20)
-            sawEOF.fulfill()
-        }
-        wait(for: [sawEOF], timeout: 5)
-        XCTAssertEqual(received, payload)
+        let result = BoundedTestSocketIO.readAllUntilEOF(clientOuter, limit: 1 << 20, timeout: 5)
+        XCTAssertTrue(result.reachedEOF, "client must observe EOF after the final bytes")
+        XCTAssertEqual(result.data, payload)
 
         close(clientOuter)
         toClose.removeAll { $0 == clientOuter }
