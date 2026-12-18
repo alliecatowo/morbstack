@@ -2089,7 +2089,8 @@ case "k8s":
             if switchContext {
                 out("current-context WILL be switched to `morbstack`.")
             } else {
-                out("current-context is NOT changed (pass --switch-context if you want that).")
+                out("An existing current-context is NOT changed (pass --switch-context if you want that).")
+                out("A new or empty file gets `morbstack` as its current-context so kubectl works.")
             }
             FileHandle.standardOutput.write(Data("Merge? [y/N] ".utf8))
             let answer = (readLine(strippingNewline: true) ?? "").trimmingCharacters(in: .whitespaces)
