@@ -306,6 +306,11 @@ to also point
 at
 .Dq morbstack
 as part of the merge.
+An existing
+.Cm current-context
+is otherwise left alone; a missing or empty file receives Morbstack's own
+config, which selects
+.Dq morbstack .
 .Fl -force
 skips the merge confirmation prompt.
 .It Cm context Op Cm status

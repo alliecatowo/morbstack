@@ -630,8 +630,12 @@ public final class K8sManager {
         let existing = try readMergeInput(at: target) ?? ""
         let (merged, replaced) = K8s.mergeKubeconfig(
             existing: existing, morbstackConfig: morbstackConfig, switchContext: switchContext)
+        // Report what the file now says, not what was requested: a missing or empty
+        // target takes Morbstack's own config, which already selects `morbstack`.
+        let switched = K8s.mergeSwitchedContext(
+            existing: existing, merged: merged, switchContext: switchContext)
         return try K8s.writeMergedKubeconfig(
-            merged, to: target, replacedExisting: replaced, switchedContext: switchContext,
+            merged, to: target, replacedExisting: replaced, switchedContext: switched,
             now: now)
     }
 

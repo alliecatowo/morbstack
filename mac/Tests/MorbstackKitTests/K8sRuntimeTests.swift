@@ -430,9 +430,66 @@ final class K8sRuntimeTests: XCTestCase {
 
         XCTAssertNil(outcome.backupPath)
         XCTAssertFalse(outcome.replacedExisting)
-        XCTAssertFalse(outcome.switchedContext)
+        // The fresh file selects `morbstack`, so the outcome must say so (#50).
+        XCTAssertTrue(outcome.switchedContext)
         XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), fixtureMorbstackConfig)
         XCTAssertEqual(try mode(of: target), 0o600)
+    }
+
+    /// Issue #50: a missing, zero-byte or whitespace-only target ends up with
+    /// Morbstack's own config, whose `current-context` is `morbstack`. The outcome
+    /// must report that whether or not `--switch-context` was passed, so the CLI
+    /// never prints "current-context is unchanged" over a file that selects us.
+    func testBlankKubeconfigReportsTheContextItActuallyHoldsWithAndWithoutSwitch() throws {
+        let blanks: [(label: String, contents: Data?)] = [
+            ("missing", nil), ("zero-byte", Data()), ("whitespace-only", Data(" \n\t\n".utf8)),
+        ]
+        for (label, contents) in blanks {
+            for switchContext in [false, true] {
+                let target = try fixtureKubeconfigTarget()
+                try? FileManager.default.removeItem(at: target)
+                if let contents { try contents.write(to: target) }
+
+                let outcome = try K8sManager.mergeIntoKubeconfig(
+                    at: target, morbstackConfig: fixtureMorbstackConfig, switchContext: switchContext)
+
+                let written = try String(contentsOf: target, encoding: .utf8)
+                let context = "\(label), switchContext=\(switchContext)"
+                XCTAssertEqual(written, fixtureMorbstackConfig, context)
+                XCTAssertEqual(KubeconfigDocument(text: written).currentContext, K8s.contextName, context)
+                XCTAssertTrue(outcome.switchedContext, context)
+                XCTAssertFalse(outcome.replacedExisting, context)
+                XCTAssertEqual(outcome.backupPath == nil, contents == nil, context)
+                XCTAssertEqual(try mode(of: target), 0o600, context)
+            }
+        }
+    }
+
+    /// The other half of #50: an existing selection is never reported as switched
+    /// (or changed) without a request, including when it already names `morbstack`.
+    func testNonBlankKubeconfigIsReportedSwitchedOnlyWhenAsked() throws {
+        let alreadyOurs = fixtureMultiContext.replacingOccurrences(
+            of: "current-context: production", with: "current-context: morbstack")
+        XCTAssertNotEqual(alreadyOurs, fixtureMultiContext, "fixture must carry a current-context")
+
+        for (original, selection) in [(fixtureMultiContext, "production"), (alreadyOurs, "morbstack")] {
+            let target = try fixtureKubeconfigTarget()
+            try Data(original.utf8).write(to: target)
+
+            let kept = try K8sManager.mergeIntoKubeconfig(
+                at: target, morbstackConfig: fixtureMorbstackConfig, switchContext: false)
+            XCTAssertFalse(kept.switchedContext, selection)
+            XCTAssertEqual(
+                KubeconfigDocument(text: try String(contentsOf: target, encoding: .utf8)).currentContext,
+                selection)
+
+            let switched = try K8sManager.mergeIntoKubeconfig(
+                at: target, morbstackConfig: fixtureMorbstackConfig, switchContext: true)
+            XCTAssertTrue(switched.switchedContext, selection)
+            XCTAssertEqual(
+                KubeconfigDocument(text: try String(contentsOf: target, encoding: .utf8)).currentContext,
+                K8s.contextName)
+        }
     }
 
     func testEmptyKubeconfigIsEmptyTextAndIsBackedUpBeforeAFreshConfig() throws {
@@ -646,6 +703,43 @@ final class K8sRuntimeTests: XCTestCase {
         }
         XCTAssertEqual(
             try FileManager.default.destinationOfSymbolicLink(atPath: target.path), socketURL.path)
+    }
+
+    func testDirectMergeWriterRejectsLinkToFIFOWithoutBackup() throws {
+        let target = try fixtureKubeconfigTarget()
+        let fifo = scratch.appendingPathComponent("fifo")
+        makeDisposableFIFO(at: fifo)
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: target.path, withDestinationPath: fifo.path)
+        XCTAssertThrowsError(try K8s.writeMergedKubeconfig(
+            "new", to: target, replacedExisting: false, switchedContext: false))
+        XCTAssertEqual(fileType(at: target), mode_t(S_IFLNK))
+        XCTAssertEqual(fileType(at: fifo), mode_t(S_IFIFO))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: target.deletingLastPathComponent().path), ["config"])
+    }
+
+    func testMergeKeepsRelativeSymlinkAndBacksUpOriginalBytes() throws {
+        let target = try fixtureKubeconfigTarget()
+        let real = scratch.appendingPathComponent("real-config")
+        let original = Data(fixtureMultiContext.utf8)
+        try original.write(to: real)
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: target.path, withDestinationPath: "../real-config")
+
+        let outcome = try K8sManager.mergeIntoKubeconfig(
+            at: target, morbstackConfig: fixtureMorbstackConfig, switchContext: false)
+        XCTAssertEqual(outcome.path, target.path)
+        XCTAssertEqual(fileType(at: target), mode_t(S_IFLNK))
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: target.path), "../real-config")
+        let merged = try String(contentsOf: real, encoding: .utf8)
+        XCTAssertTrue(merged.contains(K8s.contextName))
+        XCTAssertEqual(KubeconfigDocument(text: merged).currentContext, "production")
+        XCTAssertEqual(try mode(of: real), 0o600)
+        let backup = URL(fileURLWithPath: try XCTUnwrap(outcome.backupPath))
+        XCTAssertTrue(backup.path.hasPrefix(target.path + ".morbstack-backup-"))
+        XCTAssertEqual(fileType(at: backup), mode_t(S_IFREG))
+        XCTAssertEqual(try mode(of: backup), 0o600)
+        XCTAssertEqual(try Data(contentsOf: backup), original)
     }
 
     func testSymlinkToValidKubeconfigIsReadAsMergeInput() throws {

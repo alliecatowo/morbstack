@@ -88,7 +88,10 @@ tool that rewrites it because you flipped a local toggle is a tool that
 will eventually point `kubectl delete` at the wrong cluster. Merging
 Morbstack's context into `~/.kube/config` is a separate, explicit
 `morb k8s kubeconfig --merge`, which takes a timestamped backup first and
-never switches `current-context` unless asked. Verified directly in this
+never switches an existing `current-context` unless asked. A missing or
+empty `~/.kube/config` has no selection to protect, so it receives
+Morbstack's own config with `current-context: morbstack`, and the merge
+reports that it is now current. Verified directly in this
 pass: after a plain `morb k8s kubeconfig`, `~/.kube/config` did not
 exist — nothing touched it.
 

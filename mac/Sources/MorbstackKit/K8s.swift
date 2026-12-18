@@ -757,7 +757,8 @@ public enum K8s {
         public let backupPath: String?
         /// Whether a previous `morbstack` entry was replaced rather than added.
         public let replacedExisting: Bool
-        /// Whether `current-context` was switched to `morbstack`.
+        /// Whether this merge left `current-context` set to `morbstack`: an explicit
+        /// switch, or a missing/empty file that now holds Morbstack's own config.
         public let switchedContext: Bool
     }
 
@@ -776,7 +777,10 @@ public enum K8s {
     ///   and their formatting.
     /// * `current-context` is switched to `morbstack` only when `switchContext` is
     ///   set. Enabling a local cluster must not silently retarget a `kubectl` that
-    ///   was pointing at production.
+    ///   was pointing at production. A blank `existing` has no selection to protect,
+    ///   so it becomes `morbstackConfig` verbatim, keeping that config's own
+    ///   `current-context`; ``mergeSwitchedContext(existing:merged:switchContext:)``
+    ///   reports that truthfully.
     ///
     /// Returns the merged text and whether an existing entry was replaced.
     public static func mergeKubeconfig(
@@ -785,7 +789,7 @@ public enum K8s {
         // An empty or whitespace-only existing config means there is nothing to
         // preserve, and emitting our own file as-is is both simpler and produces a
         // cleaner result than splicing into an empty skeleton.
-        guard !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard !isBlankKubeconfig(existing) else {
             return (morbstackConfig, false)
         }
 
@@ -800,6 +804,46 @@ public enum K8s {
             merged.setCurrentContext(contextName)
         }
         return (merged.rendered(), hadOurs)
+    }
+
+    /// Whether `text` holds no kubeconfig at all (missing, zero-byte or whitespace).
+    static func isBlankKubeconfig(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// What `MergeOutcome.switchedContext` must report for a merge of `existing`
+    /// that produced `merged`: whether the merge itself made `morbstack` current.
+    ///
+    /// True on an explicit switch. Also true when `existing` was blank, because
+    /// the result is then Morbstack's own config, which already selects
+    /// `morbstack` so a brand-new kubeconfig works with `kubectl` as-is. A
+    /// non-blank `existing` never has its selection changed implicitly, so it is
+    /// never reported as switched without a request.
+    static func mergeSwitchedContext(existing: String, merged: String, switchContext: Bool) -> Bool {
+        guard switchContext || isBlankKubeconfig(existing) else { return false }
+        return KubeconfigDocument(text: merged).currentContext == contextName
+    }
+
+    /// Stage credentials privately in the destination directory. A backup must
+    /// never overwrite an earlier snapshot, even if another merge races us.
+    private static func writePrivateConfig(_ bytes: Data, to url: URL, replace: Bool) throws {
+        let staging = url.deletingLastPathComponent()
+            .appendingPathComponent(".morbstack-\(UUID().uuidString)")
+        let fd = Darwin.open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var published = false
+        defer {
+            Darwin.close(fd)
+            if !published { Darwin.unlink(staging.path) }
+        }
+        guard POSIXSocketSupport.writeAll(fd, bytes), Darwin.fchmod(fd, 0o600) == 0,
+            Darwin.fsync(fd) == 0
+        else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let flags = replace ? UInt32(0) : UInt32(RENAME_EXCL)
+        guard renamex_np(staging.path, url.path, flags) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        published = true
     }
 
     /// Writes `text` to `~/.kube/config`, backing up whatever was there first.
@@ -817,8 +861,18 @@ public enum K8s {
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: NSNumber(value: Int16(0o700))])
 
+        // Resolve the file, not just its parent. An atomic write to the
+        // original URL would replace the link itself. Keep the backup beside
+        // the user-facing path and snapshot bytes rather than copying a link.
+        let destination = url.resolvingSymlinksInPath()
+        // Revalidate the backup input even for direct callers. A plain
+        // Data(contentsOf:) can hang on a FIFO swapped in since the merge.
+        let original = try K8sManager.readMergeInput(at: url)
+        guard destination == url.resolvingSymlinksInPath() else {
+            throw MorbError.io("The kubeconfig link changed during merge. Retry the merge.")
+        }
         var backupPath: String?
-        if fm.fileExists(atPath: url.path) {
+        if let original {
             let stamp = ISO8601DateFormatter()
             stamp.formatOptions = [.withYear, .withMonth, .withDay, .withTime]
             let suffix = stamp.string(from: now)
@@ -833,13 +887,11 @@ public enum K8s {
             // Copy rather than move: if the write below fails, the original must
             // still be exactly where kubectl expects it. Never replace an earlier
             // backup: two explicit merges can legitimately happen in one second.
-            try fm.copyItem(at: url, to: backup)
+            try writePrivateConfig(Data(original.utf8), to: backup, replace: false)
             backupPath = backup.path
         }
 
-        try Data(text.utf8).write(to: url, options: .atomic)
-        // kubeconfigs hold credentials; 0600 regardless of what was there before.
-        try? fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o600))], ofItemAtPath: url.path)
+        try writePrivateConfig(Data(text.utf8), to: destination, replace: backupPath != nil)
 
         return MergeOutcome(
             path: url.path, backupPath: backupPath, replacedExisting: replacedExisting,
@@ -1107,6 +1159,16 @@ struct KubeconfigDocument {
                 lines.append(contentsOf: incoming)
             }
         }
+    }
+
+    /// The top-level `current-context` value, unquoted, or `nil` when absent or empty.
+    var currentContext: String? {
+        guard let line = lines.first(where: { $0.hasPrefix("current-context:") }) else { return nil }
+        var value = line.dropFirst("current-context:".count).trimmingCharacters(in: .whitespaces)
+        if value.count >= 2, let first = value.first, first == value.last, first == "\"" || first == "'" {
+            value = String(value.dropFirst().dropLast())
+        }
+        return value.isEmpty ? nil : value
     }
 
     /// Point `current-context` at `name`, adding the key if it is absent.
