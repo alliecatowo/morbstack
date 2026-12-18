@@ -62,7 +62,7 @@ done
 	exit 2
 }
 
-printf '%s' "$RUNTIME_VERSION" | grep -Eq '^[A-Za-z0-9._-]+$' || {
+[[ "$RUNTIME_VERSION" =~ ^[A-Za-z0-9._-]+$ ]] || {
 	echo "error: runtime version must contain only letters, digits, dot, underscore, or hyphen" >&2
 	exit 2
 }
