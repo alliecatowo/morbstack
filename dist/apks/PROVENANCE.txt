@@ -90,7 +90,14 @@ hash no longer matches).
   libuuid             2.42.3-r1  main  9ce20c7ffe2ccaa7c321893c10564abbca13c3f2edb82f60a35f1f68e004f86c  libuuid.so.1
   libxtables          1.8.13-r0  main  7535f18d9c7229178bc5e3809e5fea171033e33dfa054d88846512e1f25eefa8  libxtables.so.12 (iptables-legacy dep)
   lzo                 2.10-r5    main  a4d2dc5c6174527784244aff061c330f5c66f28d45fa8588c8076d83f0d2822c  liblzo2.so.2 (btrfs-progs dep)
-  zstd-libs           1.5.7-r2   main  2bb5136c89f5b0bbe1554c8915a3b520d5aa63ae2a51d4d821eb81698db5a818  libzstd.so.1 (btrfs-progs dep)
+  zstd-libs           1.6.0-r1   main  923a9b5fffbc8272ce65b67fa7f768a9e3ea55c395b36030dc11635f29645eae  libzstd.so.1 (btrfs-progs dep)
+
+zstd-libs re-pin (Morbstack #44): 1.5.7-r2 (sha256 2bb5136c89f5b0bbe1554c8915a3b520d5aa63ae2a51d4d821eb81698db5a818)
+was superseded in v3.24/main/aarch64 by 1.6.0-r1. The coordinator verified the
+signed v3.24 aarch64 APKINDEX and the signed zstd-libs-1.6.0-r1.apk (including
+its payload hash) with an Alpine signing key taken from the sha256-pinned
+minirootfs (dist/rootfs/PROVENANCE.txt). The sha256 above is the whole-file
+digest of that verified apk. No other package in this list changed.
 
 Explicitly NOT fetched (already present in dist/rootfs/alpine-minirootfs.tar.gz):
   musl   1.2.6-r2  -> /lib/libc.musl-aarch64.so.1, /lib/ld-musl-aarch64.so.1
