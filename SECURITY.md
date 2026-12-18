@@ -2,17 +2,12 @@
 
 ## Supported versions
 
-Morbstack is pre-release (milestone M0 — see
-[`docs/roadmap.md`](docs/roadmap.md)) and has never had a tagged release.
-**Only the latest commit on `main` is supported.** There is no LTS branch,
-no backport policy, and no version matrix — if you report an issue against
-anything other than current `main`, the first ask will be to reproduce it
-there.
-
-This will change once Morbstack starts tagging releases (see
-[`docs/PUBLISHING.md`](docs/PUBLISHING.md) and, once it exists,
-`docs/RELEASING.md`); this file will be updated at that point to name a
-real supported-versions policy instead of "latest `main`."
+Morbstack is pre-release and publishes
+[pre-release builds](https://github.com/alliecatowo/morbstack/releases)
+(see [`docs/roadmap.md`](docs/roadmap.md)). **Only the latest pre-release and
+current `main` are supported.** There is no LTS branch, no backport policy,
+and no version matrix — if you report an issue against an older build, the
+first ask will be to reproduce it on the latest pre-release or `main`.
 
 ## Reporting a vulnerability
 
@@ -24,9 +19,7 @@ GitHub gives you credit in the resulting advisory once it's disclosed.
 
 If GitHub Security Advisories isn't available or workable for you, email:
 
-TODO(human): insert a real security-contact email address here (e.g.
-security@morbstack.dev), then remove this TODO marker. Until this is
-filled in, the GitHub Security Advisory flow above is the only channel.
+me@allisons.dev.
 
 Please include:
 
