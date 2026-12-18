@@ -71,13 +71,13 @@ done
 # 3. Compile what changed. `swift build` alone does NOT build the test target —
 #    --build-tests is the whole point of this hook.
 # ---------------------------------------------------------------------------
-if printf '%s\n' "$STAGED" | grep -q '^mac/.*\.swift$'; then
+if grep -q '^mac/.*\.swift$' <<< "$STAGED"; then
 	echo "pre-commit: swift build --build-tests"
 	swift build --package-path mac --build-tests >/dev/null \
 		|| fail "Swift build (including tests) failed"
 fi
 
-if printf '%s\n' "$STAGED" | grep -q '^guest/morbinit/'; then
+if grep -q '^guest/morbinit/' <<< "$STAGED"; then
 	echo "pre-commit: cargo build + fmt"
 	(cd guest/morbinit && cargo build --quiet) || fail "cargo build failed"
 	(cd guest/morbinit && cargo fmt -- --check) || fail "cargo fmt --check failed"

@@ -174,7 +174,7 @@ libip6tc:1.8.13-r0:c5f41026c9ed74b1575d203ba9773cfebffd790ea84ef16ae9a4c030cb56b
 libuuid:2.42.3-r1:9ce20c7ffe2ccaa7c321893c10564abbca13c3f2edb82f60a35f1f68e004f86c
 libxtables:1.8.13-r0:7535f18d9c7229178bc5e3809e5fea171033e33dfa054d88846512e1f25eefa8
 lzo:2.10-r5:a4d2dc5c6174527784244aff061c330f5c66f28d45fa8588c8076d83f0d2822c
-zstd-libs:1.5.7-r2:2bb5136c89f5b0bbe1554c8915a3b520d5aa63ae2a51d4d821eb81698db5a818
+zstd-libs:1.6.0-r1:923a9b5fffbc8272ce65b67fa7f768a9e3ea55c395b36030dc11635f29645eae
 "
 
 # --- k8s: k3s + cri-dockerd, GUEST aarch64 ---
@@ -675,9 +675,11 @@ fetch_docker_cli() {
 		# own LICENSE/NOTICE/sbom.spdx.json). Verify that exact member as
 		# well as its reported version so a same-version replacement cannot
 		# silently become the candidate for a signed release.
+		local have_version
 		if [ "${have_sha}" = "${CLI_SHA256}" ] \
-			&& "${dest_file}" --version 2>/dev/null | grep -q "version ${CLI_VERSION}"; then
-			check "docker CLI already present and verified: ${dest_file} ($(${dest_file} --version))"
+			&& have_version="$("${dest_file}" --version 2>/dev/null)" \
+			&& grep -Fq "version ${CLI_VERSION}" <<< "${have_version}"; then
+			check "docker CLI already present and verified: ${dest_file} (${have_version})"
 			return 0
 		fi
 		echo "  existing ${dest_file} did not match the pinned hash and version; re-fetching" >&2
