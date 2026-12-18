@@ -170,6 +170,10 @@ enum TrackCVolumeUsageEvidence: Equatable {
 /// truthfulness rules testable without a Docker daemon or a hosted SwiftUI view.
 enum TrackCVolumeInspector {
 
+    static func canBrowse(driver: String, isFixture: Bool, isBusy: Bool) -> Bool {
+        driver == "local" && !isFixture && !isBusy
+    }
+
     static func labels(for volume: VolumeSummary) -> [TrackCVolumeLabel] {
         volume.labels
             .map { TrackCVolumeLabel(key: $0.key, value: $0.value) }
@@ -404,6 +408,7 @@ struct VolumesRootView: View {
     @State private var volumeArchiveExport: VolumeArchiveExportOperation?
     @State private var volumeArchiveExportCancellation: VolumeArchiveExportCancellation?
     @State private var volumeArchiveExportNotice: VolumeArchiveExportNotice?
+    @State private var volumeContentBrowser: VolumeContentBrowserOperation?
     @State private var areLabelsExpanded = false
     @State private var areContainerReferencesExpanded = false
     /// Whether the trailing inspector column is open. SwiftUI restores this across
@@ -443,6 +448,24 @@ struct VolumesRootView: View {
         volume.driver == "local" && !isPerformingVolumeOperation
     }
 
+    private func canBrowse(_ volume: VolumeSummary) -> Bool {
+        TrackCVolumeInspector.canBrowse(
+            driver: volume.driver,
+            isFixture: model.fixtureProvenance != nil,
+            isBusy: isPerformingVolumeOperation || volumeContentBrowser != nil)
+    }
+
+    private func browseHelp(for volume: VolumeSummary) -> String {
+        if model.fixtureProvenance != nil {
+            return "Browsing is unavailable in disconnected developer fixture data"
+        }
+        if volume.driver != "local" { return "Only Docker local-driver volumes can be browsed" }
+        if isPerformingVolumeOperation || volumeContentBrowser != nil {
+            return "Wait for the current volume operation to finish"
+        }
+        return "Browse the volume read-only; no image is pulled"
+    }
+
     private var volumeArchiveExportHelp: String {
         guard let selectedVolume else { return "Select a local volume to export" }
         return volumeArchiveExportHelp(for: selectedVolume)
@@ -478,6 +501,12 @@ struct VolumesRootView: View {
                 VolumeUnusedRemovalReview(plan: plan) { names in
                     Task { await removeUnused(names) }
                 }
+            }
+            .sheet(item: $volumeContentBrowser) { operation in
+                VolumeContentBrowserSheet(
+                    operation: operation,
+                    openDirectory: { path in loadVolumeContents(operationID: operation.id, path: path) },
+                    close: { volumeContentBrowser = nil })
             }
     }
 
@@ -586,6 +615,9 @@ struct VolumesRootView: View {
             .onChange(of: selection) { _, _ in
                 areLabelsExpanded = false
                 areContainerReferencesExpanded = false
+                if let browser = volumeContentBrowser, browser.volumeName != selectedVolume?.name {
+                    volumeContentBrowser = nil
+                }
             }
             // Selects the first row so the inspector opens with something to show —
             // the same "select the first item" convention Mail and Finder use, and the
@@ -968,6 +1000,13 @@ struct VolumesRootView: View {
                 }
 
                 Section("Actions") {
+                    Button("Browse Contents…") {
+                        beginVolumeContentBrowser(for: volume)
+                    }
+                    .disabled(!canBrowse(volume))
+                    .help(browseHelp(for: volume))
+                    .accessibilityIdentifier("volumes.browser")
+
                     Button("Export Archive…") {
                         chooseVolumeArchiveDestination(for: volume)
                     }
@@ -1104,6 +1143,52 @@ struct VolumesRootView: View {
             } catch {
                 await self.finishVolumeArchiveExport(.failure(error), for: operationID)
             }
+        }
+    }
+
+    @MainActor
+    private func beginVolumeContentBrowser(for volume: VolumeSummary) {
+        guard canBrowse(volume) else { return }
+        let operation = VolumeContentBrowserOperation(volumeName: volume.name)
+        volumeContentBrowser = operation
+        loadVolumeContents(operationID: operation.id, path: "/")
+    }
+
+    @MainActor
+    private func loadVolumeContents(operationID: UUID, path: String) {
+        guard var operation = volumeContentBrowser,
+              operation.id == operationID,
+              operation.volumeName == selectedVolume?.name,
+              operation.volumeName == model.volumes.first(where: { $0.id == selection })?.name
+        else { return }
+
+        let requestID = UUID()
+        operation.activeRequestID = requestID
+        operation.path = path
+        operation.listing = nil
+        operation.errorMessage = nil
+        volumeContentBrowser = operation
+
+        let volumeName = operation.volumeName
+        let socketPath = model.client.socketPath
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result {
+                    try VolumeContentBrowser.list(
+                        volumeName: volumeName,
+                        path: path,
+                        engine: EngineClient(socketPath: socketPath))
+                }
+            }.value
+
+            guard var current = volumeContentBrowser,
+                  current.accepts(requestID: requestID, selectedVolumeName: selectedVolume?.name)
+            else { return }
+            switch result {
+            case .success(let listing): current.listing = listing
+            case .failure(let error): current.errorMessage = MorbErrorMessage.text(for: error)
+            }
+            volumeContentBrowser = current
         }
     }
 
