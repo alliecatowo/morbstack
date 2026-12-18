@@ -23,6 +23,8 @@ codesign --force --sign - \
 
 # Same post-check the bundle build does: never hand back a daemon that silently
 # lost the one entitlement it exists to carry.
-codesign -d --entitlements - mac/.build/debug/morbstackd 2>&1 \
-	| grep -q "com.apple.security.virtualization" \
-	|| { echo "error: morbstackd lost its virtualization entitlement during signing" >&2; exit 1; }
+if ! entitlements_out="$(codesign -d --entitlements - mac/.build/debug/morbstackd 2>&1)" \
+	|| ! grep -q "com.apple.security.virtualization" <<< "$entitlements_out"; then
+	echo "error: morbstackd lost its virtualization entitlement during signing" >&2
+	exit 1
+fi
