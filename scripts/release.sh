@@ -185,7 +185,7 @@ if ! codesign --verify --deep --strict "${MOUNTED_APP}" 2>&1; then
 	exit 1
 fi
 
-if ! codesign -d --entitlements - "${MOUNTED_DAEMON}" 2>&1 | grep -q "com.apple.security.virtualization"; then
+if ! codesign -d --entitlements - "${MOUNTED_DAEMON}" 2>&1 | grep -F "com.apple.security.virtualization" >/dev/null; then
 	echo "error: morbstackd inside the packaged DMG does not carry com.apple.security.virtualization" >&2
 	echo "       this DMG's engine can never boot a VM, on this Mac or any other — do not ship it" >&2
 	exit 1
