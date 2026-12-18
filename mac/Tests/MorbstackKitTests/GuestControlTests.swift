@@ -14,12 +14,27 @@ import XCTest
 /// ``GuestControl`` and the test plays the part of `morbinit` on the other.
 final class GuestControlTests: XCTestCase {
 
+    private static let hangBudget: TimeInterval = 60
     private var peer: Int32 = -1
+    private var peerGroup = DispatchGroup()
+    private var watchdog: TestHangWatchdog?
+
+    override func setUp() {
+        super.setUp()
+        peerGroup = DispatchGroup()
+        watchdog = TestHangWatchdog(testName: name, budget: Self.hangBudget)
+    }
 
     override func tearDown() {
-        if peer >= 0 { close(peer) }
-        peer = -1
+        if peer >= 0 {
+            Darwin.shutdown(peer, SHUT_RDWR)
+            _ = peerGroup.wait(timeout: .now() + 2)
+            close(peer)
+            peer = -1
+        }
         super.tearDown()
+        watchdog?.disarm()
+        watchdog = nil
     }
 
     /// Builds a `GuestControl` whose peer end the test keeps.
@@ -34,10 +49,17 @@ final class GuestControlTests: XCTestCase {
     }
 
     /// Reads and discards whatever the channel wrote, so the peer stays in sync.
-    private func drainOneRequest() {
-        var buffer = [UInt8](repeating: 0, count: 1024)
-        _ = buffer.withUnsafeMutableBytes { raw -> Int in
-            POSIXSocketSupport.readSome(peer, into: raw.baseAddress!, count: raw.count)
+    private static func drainOneRequest(from fd: Int32, timeout: TimeInterval = 5) {
+        _ = BoundedTestSocketIO.readAvailable(fd, atLeast: 1, timeout: timeout)
+    }
+
+    private func runOnPeer(_ body: @escaping @Sendable (Int32) -> Void) {
+        let peerFD = peer
+        let group = peerGroup
+        group.enter()
+        DispatchQueue.global().async {
+            defer { group.leave() }
+            body(peerFD)
         }
     }
 
@@ -56,9 +78,9 @@ final class GuestControlTests: XCTestCase {
         XCTAssertFalse(control.isUsable, "a timed-out channel must not be reused")
 
         // The late reply is now unreachable rather than mistaken for the next answer.
-        drainOneRequest()
+        Self.drainOneRequest(from: peer, timeout: 5)
         let pong = try MRB0.encode(payload: Data(#"{"type":"pong","uptime_ms":1}"#.utf8))
-        _ = POSIXSocketSupport.writeAll(peer, pong)
+        _ = BoundedTestSocketIO.writeAll(peer, pong, timeout: 5)
 
         XCTAssertThrowsError(try control.ping(timeout: 0.2)) { error in
             XCTAssertTrue("\(error)".contains("unusable") || "\(error)".contains("closed"), "\(error)")
@@ -68,14 +90,13 @@ final class GuestControlTests: XCTestCase {
     /// A frame with bad magic desynchronises the stream, so it poisons too.
     func testAFramingViolationPoisonsTheChannel() throws {
         let control = try makeChannel()
-        let peerFD = peer
 
-        DispatchQueue.global().async { [weak self] in
-            self?.drainOneRequest()
+        runOnPeer { peerFD in
+            Self.drainOneRequest(from: peerFD, timeout: 5)
             var garbage = Data("XXXX".utf8)
             garbage.append(contentsOf: [0, 0, 0, 2])
             garbage.append(Data("{}".utf8))
-            _ = POSIXSocketSupport.writeAll(peerFD, garbage)
+            _ = BoundedTestSocketIO.writeAll(peerFD, garbage, timeout: 5)
         }
 
         XCTAssertThrowsError(try control.ping(timeout: 2)) { error in
@@ -91,16 +112,15 @@ final class GuestControlTests: XCTestCase {
     /// boot budget expires).
     func testInfoDecodesTheDockerReadinessFields() throws {
         let control = try makeChannel()
-        let peerFD = peer
 
-        DispatchQueue.global().async { [weak self] in
-            self?.drainOneRequest()
+        runOnPeer { peerFD in
+            Self.drainOneRequest(from: peerFD, timeout: 5)
             let payload = #"""
                 {"type":"info","morbinit_version":"0.1.0","kernel":"6.18.15",
                  "docker_ready":true,"docker_data_on_disk":true}
                 """#
             if let frame = try? MRB0.encode(payload: Data(payload.utf8)) {
-                _ = POSIXSocketSupport.writeAll(peerFD, frame)
+                _ = BoundedTestSocketIO.writeAll(peerFD, frame, timeout: 5)
             }
         }
 
@@ -230,12 +250,11 @@ final class GuestControlTests: XCTestCase {
     /// A well-formed exchange leaves the channel usable, and closing is idempotent.
     func testASuccessfulExchangeKeepsTheChannelUsable() throws {
         let control = try makeChannel()
-        let peerFD = peer
 
-        DispatchQueue.global().async { [weak self] in
-            self?.drainOneRequest()
+        runOnPeer { peerFD in
+            Self.drainOneRequest(from: peerFD, timeout: 5)
             let pong = try? MRB0.encode(payload: Data(#"{"type":"pong","uptime_ms":4321}"#.utf8))
-            if let pong { _ = POSIXSocketSupport.writeAll(peerFD, pong) }
+            if let pong { _ = BoundedTestSocketIO.writeAll(peerFD, pong, timeout: 5) }
         }
 
         XCTAssertEqual(try control.ping(timeout: 2), 4321)
