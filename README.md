@@ -23,6 +23,8 @@ app — is thin, native Swift glue.
   `morb bench run` is the same one-command harness that produced those
   numbers; it measures your own machine rather than asking you to trust
   ours. Full run and methodology: [`docs/audit/ENGINE-MATRIX.md`](docs/audit/ENGINE-MATRIX.md) §10.
+![Morbstack dark native Images view showing four local images with nginx:alpine selected and two container references](docs/screenshots/images.png)
+
 - **Free forever**, Apache-2.0 — no license nags, no seat count, no
   "personal use only."
 - **No account.** Nothing to sign in to, nothing phoning home to gate a
@@ -30,8 +32,7 @@ app — is thin, native Swift glue.
 - **No telemetry.** Verified by grepping `mac/Sources` for any
   analytics/telemetry SDK: there isn't one. (The only hits for words like
   "analytics" or "sentry" in that tree are deterministic fixture strings used for
-  local app/UI-test data — not code
-  that runs, and not data that goes anywhere.)
+  local app/UI-test data — not code that runs, and not data that goes anywhere.)
 - **Unmodified upstream Docker Engine.** Morbstack doesn't reimplement
   Docker Engine — it fetches the real static Docker release binaries
   (`dockerd`, `containerd`, `runc`, the `docker` CLI, Compose, Buildx) and
@@ -92,9 +93,10 @@ documented as a macOS platform floor, not glossed over as fixed.
 
 ## Status: pre-release (milestone M0)
 
-Morbstack is not yet something you run containers with day to day. There
-is no packaged app or DMG yet (see "Install" below), and real gaps remain
-— read this section before trying it, not after something breaks.
+Morbstack is not yet daily-driver ready. An ad-hoc-signed, unnotarized Apple
+Silicon `v0.1.0-m0` prerelease ZIP (`Morbstack.app`) and local source builds
+are covered under "Install" below, and real gaps remain — read this section
+before trying it, not after something breaks.
 
 **What works** is split deliberately between live evidence and newly landed
 release plumbing. The historical VM results live in
@@ -120,21 +122,24 @@ clean-profile VM pass is marked that way rather than promoted to a claim.
 - Docker-in-Docker via the bind-mounted socket, OOM/disk-full failure
   modes matching real Docker's contract, and restart policies surviving
   a daemon restart.
-- The development app bundle now carries signed upstream Docker, Compose,
-  Buildx, kernel, initramfs, and optional Kubernetes artifacts. The consented
-  setup transaction installs only Morbstack-owned links, registers a Docker
-  context, and creates `~/.docker/run/docker.sock` only when that conventional
-  location is absent and safe to own. **Clean-profile, real-VM evidence is
-  still pending** before this is called an out-of-the-box release guarantee.
+- `Morbstack.app` bundles ad-hoc-signed upstream `docker`, Compose, and Buildx
+  binaries alongside the versioned runtime payload (kernel, initramfs, and
+  Kubernetes binaries; Kubernetes stays off by default). Consented setup
+  installs only Morbstack-owned links, registers the `morbstack` Docker
+  context, and creates `~/.docker/run/docker.sock` only when that path is
+  absent and safe to own. **Clean-profile, real-VM evidence is still pending**
+  before this is called an out-of-the-box release guarantee.
 
 **What does not work yet** — the honest list, not softened:
 
-- **No packaged app.** You build from source (below). No DMG, no
-  Homebrew cask yet.
+- **No Developer ID-signed or notarized DMG.** The `v0.1.0-m0` prerelease
+  ships an ad-hoc-signed, unnotarized Apple Silicon ZIP
+  (`Morbstack-0.1.0-m0-macos-arm64.zip`), so Gatekeeper blocks first launch
+  until you explicitly allow it (see "Install" below).
 - **No `morb.local` domains or general split-DNS integration.**
-  `host.docker.internal` and `gateway.docker.internal` are the deliberate
-  exception: they resolve to the VM NAT gateway inside containers, so they
-  reach services listening on the Mac.
+  `host.docker.internal` and `gateway.docker.internal` are wired to resolve to
+  the VM NAT gateway inside containers; live bare-name revalidation is still
+  pending (see [`docs/parity.md`](docs/parity.md)).
 - **The per-user background service is implemented, but release evidence is
   pending.** It is an explicit, default-off Login Items choice backed by a
   signed `SMAppService` LaunchAgent; it never starts the VM or containers on
@@ -143,8 +148,8 @@ clean-profile VM pass is marked that way rather than promoted to a claim.
   registration, app update, engine reachability after the window closes, and
   repair/uninstall behavior—remains a release gate. See
   [`docs/background-service.md`](docs/background-service.md).
-- **Buildx is bundled, pending clean-profile evidence.** The app’s Buildx
-  plugin is the unmodified upstream binary and setup installs it in Docker’s
+- **Buildx is bundled, pending clean-profile evidence.** The app's Buildx
+  plugin is the unmodified upstream binary and setup installs it in Docker's
   standard plugin location. Its live clean-machine contract is not claimed
   complete until the release matrix proves it against a fresh VM.
 - **No inotify across a VirtioFS bind mount.** A host-side edit is
@@ -176,9 +181,13 @@ window's own composited content — so the frame, traffic lights, unified toolba
 material, inspector and Liquid Glass in those files are the real thing, and nothing else on
 the desktop can leak into the frame.
 
+![Morbstack dark native Containers view showing four running containers—standalone web-preview and worker at top, and storefront-cache-1 and storefront-gateway-1 grouped under the storefront Compose project—with the container inspector unselected](docs/screenshots/containers.png)
+
+*Containers view: standalone containers (`web-preview`, `worker`) appear ungrouped at the top, while Compose services (`storefront-cache-1`, `storefront-gateway-1`) are grouped under their `storefront` project header.*
+
 The repository deliberately does **not** publish synthetic inner-content screenshots as
 evidence of the native UI. A headless SwiftUI/AppKit image cannot represent any of the
-chrome above, and this project has been misled by one before. `swift run MorbShots`
+chrome above, and this project has been misled by one before. `cd mac && swift run MorbShots`
 validates deterministic fixture data only; it writes no images.
 
 For a visual review, launch the app in a real window and inspect it with Computer Use in
@@ -194,37 +203,95 @@ under Accessibility before it can drive the app. See
   Intel Mac support story.
 - **macOS 26 (Tahoe) or later** to run Morbstack — `mac/Package.swift`
   declares a `macOS(.v26)` deployment target and `Info.plist` sets
-  `LSMinimumSystemVersion` to `26.0`, so the app adopts Tahoe’s native window
+  `LSMinimumSystemVersion` to `26.0`, so the app adopts Tahoe's native window
   and Liquid Glass behavior rather than compatibility metrics.
-- **Xcode 26 or later** to build it — needed for the Swift 6.3 compiler
-  and `Virtualization.framework`.
+- **For local builds from source:** **Xcode 26 or later** (needed for the
+  Swift 6.3 compiler and `Virtualization.framework`),
+  **[mise](https://mise.jdx.dev/)** (pins Rust and build tooling in
+  [`mise.toml`](mise.toml)), and the `aarch64-unknown-linux-musl` cross
+  toolchain when building the guest initramfs or `Morbstack.app` (see
+  [`dist/CROSS_COMPILE.md`](dist/CROSS_COMPILE.md)).
 
 ## Install
 
-**From source, today** — this is the only way to run Morbstack right
-now:
+### Pre-release ZIP (`v0.1.0-m0`, Apple Silicon)
+
+Download `Morbstack-0.1.0-m0-macos-arm64.zip` and `checksums.txt` from the
+[`v0.1.0-m0` prerelease](https://github.com/alliecatowo/morbstack/releases/tag/v0.1.0-m0)
+(Apple Silicon, macOS 26+). The archive contains `Morbstack.app`
+(`MorbstackApp`, `morbstackd`, `morb`), the bundled upstream `docker`, Compose,
+and Buildx binaries, and the versioned runtime payload (kernel, initramfs, and
+Kubernetes binaries; Kubernetes remains off by default).
+
+`Morbstack.app` is **ad-hoc signed and not notarized** (no DMG), so Gatekeeper
+may block first launch. Verify the source and checksum before opening it.
 
 ```sh
-git clone <this repository>
-cd morbstack
-mise trust && mise install   # one-time: pulls the pinned Rust toolchain
-mise run build                # builds morbstackd, morb, and morbinit
-mise run test                 # runs the Swift and Rust test suites
+shasum -a 256 -c checksums.txt
 ```
 
-See "Running" below for the full walkthrough from there to a working
-`docker run`.
+If verification succeeds, extract the ZIP in Finder and drag the app to
+`/Applications`. If macOS blocks it, review the warning in System Settings
+under Privacy & Security before deciding whether to proceed.
 
-**A DMG and a Homebrew cask are not available yet.** Packaging and signed
-releases are tracked as REL-1 through REL-5 in [`TASKS.md`](TASKS.md); the
-blocker is notarization, and an unnotarized DMG is Gatekeeper-blocked for
-everyone except whoever built it. Nothing on this page should be read as
-"download a build"; there isn't one yet.
+Launch `/Applications/Morbstack.app` and review the first-run setup sheet, which
+links the bundled `docker`, Compose, and Buildx binaries and registers the
+`morbstack` Docker context without overwriting existing contexts or credentials
+([`docs/first-run.md`](docs/first-run.md)). Terminal equivalent:
+
+```sh
+/Applications/Morbstack.app/Contents/MacOS/morb install-cli --print-plan
+/Applications/Morbstack.app/Contents/MacOS/morb install-cli
+```
+
+### Local build (from source)
+
+Clone the repo and bootstrap `mise` (trust is required once before `mise` will
+read [`mise.toml`](mise.toml)):
+
+```sh
+git clone https://github.com/alliecatowo/morbstack.git
+cd morbstack
+mise trust && mise install
+```
+
+To assemble a local ad-hoc-signed `dist/Morbstack.app`:
+
+```sh
+# One-time guest cross-compilation setup (see dist/CROSS_COMPILE.md):
+brew tap messense/macos-cross-toolchains
+brew install messense/macos-cross-toolchains/aarch64-unknown-linux-musl
+mise x -- rustup target add aarch64-unknown-linux-musl
+
+# Fetch pinned upstream assets, build the guest initramfs, and assemble the app:
+./scripts/fetch-guest-assets.sh
+mise run guest-image
+mise run app
+open dist/Morbstack.app
+```
+
+`mise run app` verifies the staged host CLI binaries against their SHA-256 pins,
+packages the already-fetched runtime payload (`kernel/vmlinux`,
+`kernel/initrd.img`, `k8s/k3s`, `k8s/cri-dockerd`) with a generated manifest,
+and ad-hoc signs inside-out so `morbstackd` keeps its
+`com.apple.security.virtualization` entitlement. After changes under
+`guest/morbinit/`, re-run `mise run guest-image` and then `mise run app` to
+update the bundle.
+
+For a host-only debug build (`morbstackd`, `morb`, and host-arch `morbinit`, no
+`.app`), run `mise run build` and continue under "Running" below. See
+[`docs/build.md`](docs/build.md) for all `mise` tasks and
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for local checks and tests.
 
 ## Running
 
-The exact command sequence from a fresh clone to a working
-`docker run`/`docker compose` setup:
+If you installed `Morbstack.app` from the `v0.1.0-m0` prerelease ZIP or
+`mise run app`, launch the app, complete the first-run CLI setup, and run the
+`docker` commands at the end of this section (do not also run
+`mise run run-daemon` while the app's daemon is active, as both share
+`~/.morbstack/run/morbstackd.lock`).
+
+To run the debug daemon and CLI directly from a fresh source checkout:
 
 ```sh
 mise trust && mise install
@@ -238,9 +305,9 @@ Check the host is capable, and see what setup is outstanding:
 ```
 
 Fetch and hash-verify the pinned guest kernel, Docker engine binaries,
-Alpine minirootfs, guest fsutils, and the complete host Docker toolchain
-(`docker`, Compose, and buildx) — see [`NOTICE`](NOTICE) for exactly what
-these are and where they come from:
+Alpine minirootfs, guest fsutils, optional Kubernetes payload, and the
+complete host Docker toolchain (`docker`, Compose, and buildx) — see
+[`NOTICE`](NOTICE) for exactly what these are and where they come from:
 
 ```sh
 ./scripts/fetch-guest-assets.sh
@@ -258,7 +325,9 @@ for every file it may touch and the inverse removal command.
 # Open a new login shell after the PATH step, then use docker normally.
 ```
 
-Cross-compile `morbinit` and assemble the bootable initramfs:
+Cross-compile `morbinit` and assemble the bootable initramfs (requires the
+`aarch64-unknown-linux-musl` cross toolchain and Rust target from "Local build
+(from source)" above; see [`dist/CROSS_COMPILE.md`](dist/CROSS_COMPILE.md)):
 
 ```sh
 mise run guest-image
@@ -284,7 +353,8 @@ curl -fsS http://127.0.0.1:8080   # nginx welcome page, from the Mac
 
 If you deliberately kept another Docker context current, use the one-command
 override (`DOCKER_CONTEXT=morbstack docker ps`) or switch explicitly with
-`./mac/.build/debug/morb context use`.
+`./mac/.build/debug/morb context use --force` (or
+`docker context use morbstack`).
 
 `docker compose version` and `docker buildx version` should now both work
 without a separate plugin-install step.
