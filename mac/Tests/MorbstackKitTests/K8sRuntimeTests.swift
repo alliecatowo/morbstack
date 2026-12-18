@@ -705,6 +705,19 @@ final class K8sRuntimeTests: XCTestCase {
             try FileManager.default.destinationOfSymbolicLink(atPath: target.path), socketURL.path)
     }
 
+    func testDirectMergeWriterRejectsLinkToFIFOWithoutBackup() throws {
+        let target = try fixtureKubeconfigTarget()
+        let fifo = scratch.appendingPathComponent("fifo")
+        makeDisposableFIFO(at: fifo)
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: target.path, withDestinationPath: fifo.path)
+        XCTAssertThrowsError(try K8s.writeMergedKubeconfig(
+            "new", to: target, replacedExisting: false, switchedContext: false))
+        XCTAssertEqual(fileType(at: target), mode_t(S_IFLNK))
+        XCTAssertEqual(fileType(at: fifo), mode_t(S_IFIFO))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: target.deletingLastPathComponent().path), ["config"])
+    }
+
     func testMergeKeepsRelativeSymlinkAndBacksUpOriginalBytes() throws {
         let target = try fixtureKubeconfigTarget()
         let real = scratch.appendingPathComponent("real-config")

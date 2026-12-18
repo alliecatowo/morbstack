@@ -786,8 +786,14 @@ public enum K8s {
         // original URL would replace the link itself. Keep the backup beside
         // the user-facing path and snapshot bytes rather than copying a link.
         let destination = url.resolvingSymlinksInPath()
+        // Revalidate the backup input even for direct callers. A plain
+        // Data(contentsOf:) can hang on a FIFO swapped in since the merge.
+        let original = try K8sManager.readMergeInput(at: url)
+        guard destination == url.resolvingSymlinksInPath() else {
+            throw MorbError.io("The kubeconfig link changed during merge. Retry the merge.")
+        }
         var backupPath: String?
-        if fm.fileExists(atPath: url.path) {
+        if let original {
             let stamp = ISO8601DateFormatter()
             stamp.formatOptions = [.withYear, .withMonth, .withDay, .withTime]
             let suffix = stamp.string(from: now)
@@ -802,7 +808,7 @@ public enum K8s {
             // Copy rather than move: if the write below fails, the original must
             // still be exactly where kubectl expects it. Never replace an earlier
             // backup: two explicit merges can legitimately happen in one second.
-            try writePrivateConfig(Data(contentsOf: destination), to: backup, replace: false)
+            try writePrivateConfig(Data(original.utf8), to: backup, replace: false)
             backupPath = backup.path
         }
 
