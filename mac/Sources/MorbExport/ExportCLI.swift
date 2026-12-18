@@ -98,7 +98,7 @@ enum ExportCLI {
         }
 
         if !json {
-            out("Exporting one local named-volume archive (no pull, registry, or credentials access)")
+            out("Exporting one default local named-volume archive (no pull, remote mounts, or credentials access)")
             out("  volume       \(terminalSafe(request.name))")
             out("  output       \(terminalSafe(request.output.path))")
             out("  replace      \(request.replaceExisting ? "yes, after helper cleanup and a complete stream" : "no")")
@@ -295,9 +295,9 @@ enum ExportCLI {
           morb export volume <name> --output <path> [--replace]
 
         `image` saves one already-local Morbstack image through one GET /images/get
-        request. `volume` archives one explicit existing Docker local-driver volume
-        through one owned stopped read-only helper container. Volume export requires
-        an already-local helper image and never pulls one.
+        request. `volume` archives one explicit default Docker local-driver volume
+        with no custom mount options, through one owned stopped read-only helper.
+        Volume export requires an already-local helper image and never pulls one.
 
         The parent directory must already exist. `--output` is required, may be an
         absolute, ~/ or relative path, and must not be inside Morbstack-owned data.

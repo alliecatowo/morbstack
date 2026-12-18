@@ -55,6 +55,7 @@ public enum VolumeArchiveExportError: Error, CustomStringConvertible, LocalizedE
     case invalidVolumeName
     case volumeNotFound
     case unsupportedVolumeDriver(String)
+    case unsupportedVolumeOptions
     case helperImageUnavailable
     case invalidOutputURL
     case outputDirectoryUnavailable
@@ -78,6 +79,8 @@ public enum VolumeArchiveExportError: Error, CustomStringConvertible, LocalizedE
             return "the selected Morbstack volume no longer exists"
         case .unsupportedVolumeDriver(let driver):
             return "refusing to export volume data from driver \(driver); only Docker local-driver volumes are supported"
+        case .unsupportedVolumeOptions:
+            return "refusing to export a local-driver volume with custom mount options; only default Docker-managed local volumes are supported"
         case .helperImageUnavailable:
             return "no already-local image is available for the temporary read-only volume helper; this export never pulls an image"
         case .invalidOutputURL:
@@ -115,7 +118,9 @@ public enum VolumeArchiveExportError: Error, CustomStringConvertible, LocalizedE
 /// Exports one selected, already-existing Docker `local` volume from Morbstack.
 ///
 /// The service first validates the output policy and then reads `/volumes/<name>`.
-/// It refuses every non-`local` driver and refuses to pull an image: the stopped
+/// It refuses every non-`local` driver and every custom local-driver mount option,
+/// which could redirect the volume to host paths or network filesystems. It refuses
+/// to pull an image: the stopped
 /// helper uses one already-local image only. The helper mounts exactly the selected
 /// volume at `/data:ro`; its archive endpoint is streamed to the shared private
 /// staging writer. The helper is removed before atomic publication, and every error
@@ -169,10 +174,7 @@ public enum VolumeArchiveExporter {
                 }
                 throw error
             }
-            let driver = JSONRead.string(volume, "Driver") ?? "unknown"
-            guard driver == "local" else {
-                throw VolumeArchiveExportError.unsupportedVolumeDriver(driver)
-            }
+            let driver = try requireExportableVolume(volume)
 
             guard let helperImage = try alreadyLocalHelperImage(on: engine) else {
                 throw VolumeArchiveExportError.helperImageUnavailable
@@ -254,6 +256,22 @@ public enum VolumeArchiveExporter {
             staging.discard()
             throw error
         }
+    }
+
+    /// Accept only the default Docker-managed local volume. The `local` driver also
+    /// supports custom mounts such as NFS/CIFS and host paths through `Options`; those
+    /// would violate this export's no-network/no-host-path contract.
+    static func requireExportableVolume(_ volume: [String: Any]) throws -> String {
+        let driver = JSONRead.string(volume, "Driver") ?? "unknown"
+        guard driver == "local" else {
+            throw VolumeArchiveExportError.unsupportedVolumeDriver(driver)
+        }
+        if let rawOptions = volume["Options"], !(rawOptions is NSNull) {
+            guard let options = rawOptions as? [String: Any], options.isEmpty else {
+                throw VolumeArchiveExportError.unsupportedVolumeOptions
+            }
+        }
+        return driver
     }
 
     private static func alreadyLocalHelperImage(on engine: EngineClient) throws -> String? {
