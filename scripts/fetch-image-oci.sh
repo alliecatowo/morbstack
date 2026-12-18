@@ -151,8 +151,8 @@ case "${INDEX_MEDIA_TYPE}" in
 	;;
 *)
 	CHILD_DIGEST="$(jq -r --arg arch "${PLATFORM_ARCH}" --arg os "${PLATFORM_OS}" \
-		'.manifests[] | select(.platform.architecture == $arch and .platform.os == $os) | .digest' \
-		"${INDEX_JSON}" | head -n1)"
+		'limit(1; .manifests[] | select(.platform.architecture == $arch and .platform.os == $os) | .digest)' \
+		"${INDEX_JSON}")"
 	[ -n "${CHILD_DIGEST}" ] || {
 		echo "error: no ${PLATFORM_OS}/${PLATFORM_ARCH} manifest found in index for ${IMAGE}:${TAG}" >&2
 		jq -r '.manifests[] | "  found: \(.platform.os)/\(.platform.architecture)"' "${INDEX_JSON}" >&2 || true
@@ -316,8 +316,9 @@ TMP_TAR="$(mktemp "${WORK_DIR}/oci-tar.XXXXXX")"
 	-cf "${TMP_TAR}" oci-layout index.json manifest.json blobs)
 
 # Sanity check: the tar should contain exactly the layout root entries.
+TAR_LISTING="$(tar -tf "${TMP_TAR}")"
 for required in index.json manifest.json oci-layout; do
-	if ! tar -tf "${TMP_TAR}" | grep -qx "${required}"; then
+	if ! grep -qx "${required}" <<< "${TAR_LISTING}"; then
 		echo "error: assembled tar is missing ${required} at its root" >&2
 		exit 1
 	fi
@@ -327,7 +328,7 @@ done
 # entries with a trailing metadata line and AppleDouble files as `._name`;
 # both are fatal to `docker load` in the guest, so catch them here rather
 # than at boot-gate time.
-if tar -tf "${TMP_TAR}" | grep -qE '(^|/)\._|^\./\._'; then
+if grep -qE '(^|/)\._|^\./\._' <<< "${TAR_LISTING}"; then
 	echo "error: assembled tar contains macOS AppleDouble entries" >&2
 	exit 1
 fi
