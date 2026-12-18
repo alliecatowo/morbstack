@@ -126,10 +126,15 @@ succeeds where Docker Desktop fails synchronously, for example).
 ## Native-window validation
 
 The repository publishes real WindowServer-composited window captures (such as
-the Images view above) and deliberately does not publish synthetic inner-content
-renders as evidence of the native UI. A headless SwiftUI/AppKit image cannot
-represent the macOS window frame, traffic lights, unified toolbar, sidebar
-material, inspector, focus, or Liquid Glass composition that WindowServer owns.
+the Images view above and the Containers view below) and deliberately does not
+publish synthetic inner-content renders as evidence of the native UI. A headless
+SwiftUI/AppKit image cannot represent the macOS window frame, traffic lights,
+unified toolbar, sidebar material, inspector, focus, or Liquid Glass composition
+that WindowServer owns.
+
+![Morbstack dark native Containers view showing four running containers—standalone web-preview and worker at top, and storefront-cache-1 and storefront-gateway-1 grouped under the storefront Compose project—with the container inspector unselected](docs/screenshots/containers.png)
+
+*Containers view: standalone containers (`web-preview`, `worker`) appear ungrouped at the top, while Compose services (`storefront-cache-1`, `storefront-gateway-1`) are grouped under their `storefront` project header.*
 
 `cd mac && swift run MorbShots` validates deterministic fixture data only; it writes no images.
 For a visual review, launch the fixture-backed app in a real window and inspect it with
