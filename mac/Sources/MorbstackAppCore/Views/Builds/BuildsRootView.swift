@@ -80,9 +80,27 @@ enum BuildCacheList {
     }
 }
 
-private enum BuildDataScope: Hashable {
+enum BuildDataScope: Hashable {
     case cache
     case history
+}
+
+/// Which Builds states mount the system inspector. The route's search field is
+/// attached only to inspector content, so the search glyph must be offered exactly
+/// when this is true — otherwise activating it has nowhere to show the field.
+enum BuildsInspectorPresence {
+    static func isMounted(
+        scope: BuildDataScope,
+        externalBuildOperationsAreAvailable: Bool,
+        hasCacheRecords: Bool,
+        historyState: BuildxHistoryLoadState,
+        hasHistoryRecords: Bool
+    ) -> Bool {
+        if !externalBuildOperationsAreAvailable, scope == .history { return false }
+        if scope == .cache { return hasCacheRecords }
+        if case .loaded = historyState { return hasHistoryRecords }
+        return false
+    }
 }
 
 /// The selected history row deliberately has no eager detail fetch. `history ls` and
@@ -624,10 +642,12 @@ struct BuildsRootView: View {
     /// the exact complement of the states where `toolbarContent` must supply the
     /// trailing commands itself.
     private var inspectorIsMounted: Bool {
-        if !externalBuildOperationsAreAvailable, scope == .history { return false }
-        if scope == .cache { return !records.isEmpty }
-        if case .loaded = model.buildHistoryState { return !model.buildHistory.isEmpty }
-        return false
+        BuildsInspectorPresence.isMounted(
+            scope: scope,
+            externalBuildOperationsAreAvailable: externalBuildOperationsAreAvailable,
+            hasCacheRecords: !records.isEmpty,
+            historyState: model.buildHistoryState,
+            hasHistoryRecords: !model.buildHistory.isEmpty)
     }
 
     /// See the note on `VolumesRootView.trailingCommandItems`.
@@ -637,8 +657,15 @@ struct BuildsRootView: View {
         // content only supplies the field; without this item nothing in the toolbar
         // invokes it. Declared outside the `scope == .cache` branch because both scopes
         // are searchable — the History table filters on the same query.
-        RouteSearchToolbarItem(
-            id: "builds.search", subject: "build records", isActive: $searchIsActive)
+        // Offered only while the inspector (which carries the field) is mounted, like
+        // every other route: on the empty/loading/unavailable screens the glyph would
+        // flip `searchIsActive` with no field to show, and the field would later pop
+        // open by itself once records arrived. `query` is never cleared here, so text
+        // the user typed survives a refresh that briefly unmounts the inspector.
+        if inspectorIsMounted {
+            RouteSearchToolbarItem(
+                id: "builds.search", subject: "build records", isActive: $searchIsActive)
+        }
         if scope == .cache {
             ToolbarItem(id: "builds.start", placement: .primaryAction) {
                 Button {
