@@ -675,9 +675,11 @@ fetch_docker_cli() {
 		# own LICENSE/NOTICE/sbom.spdx.json). Verify that exact member as
 		# well as its reported version so a same-version replacement cannot
 		# silently become the candidate for a signed release.
+		local have_version
 		if [ "${have_sha}" = "${CLI_SHA256}" ] \
-			&& "${dest_file}" --version 2>/dev/null | grep -q "version ${CLI_VERSION}"; then
-			check "docker CLI already present and verified: ${dest_file} ($(${dest_file} --version))"
+			&& have_version="$("${dest_file}" --version 2>/dev/null)" \
+			&& grep -Fq "version ${CLI_VERSION}" <<< "${have_version}"; then
+			check "docker CLI already present and verified: ${dest_file} (${have_version})"
 			return 0
 		fi
 		echo "  existing ${dest_file} did not match the pinned hash and version; re-fetching" >&2
