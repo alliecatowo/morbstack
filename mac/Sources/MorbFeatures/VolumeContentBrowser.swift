@@ -85,6 +85,7 @@ public enum VolumeContentBrowserError: Error, CustomStringConvertible, Localized
     case invalidPath
     case volumeNotFound
     case unsupportedVolumeDriver(String)
+    case unsupportedVolumeOptions
     case helperImageUnavailable
     case pathNotFound
     case pathIsNotADirectory
@@ -104,6 +105,8 @@ public enum VolumeContentBrowserError: Error, CustomStringConvertible, Localized
             return "the selected Morbstack volume no longer exists"
         case .unsupportedVolumeDriver(let driver):
             return "refusing to browse volume data from driver \(driver); only Docker local-driver volumes are supported"
+        case .unsupportedVolumeOptions:
+            return "refusing to browse a local-driver volume with custom mount options; only default Docker-managed local volumes are supported"
         case .helperImageUnavailable:
             return "no already-local image is available for the temporary read-only volume helper; browsing never pulls an image"
         case .pathNotFound:
@@ -180,10 +183,7 @@ public enum VolumeContentBrowser {
             }
             throw error
         }
-        let driver = JSONRead.string(volume, "Driver") ?? "unknown"
-        guard driver == "local" else {
-            throw VolumeContentBrowserError.unsupportedVolumeDriver(driver)
-        }
+        try validateBrowsableVolume(volume)
 
         guard let helperImage = try alreadyLocalHelperImage(on: engine) else {
             throw VolumeContentBrowserError.helperImageUnavailable
@@ -271,6 +271,24 @@ public enum VolumeContentBrowser {
             let rhsIsDirectory = rhs.kind == .directory
             if lhsIsDirectory != rhsIsDirectory { return lhsIsDirectory }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    /// Keep browsing on the same default-volume policy as archive export. A local
+    /// volume with custom mount options can point at NFS/CIFS or a host path; attaching
+    /// it to the read-only helper can still initiate that external mount.
+    static func validateBrowsableVolume(_ volume: [String: Any]) throws {
+        do {
+            _ = try VolumeArchiveExporter.requireExportableVolume(volume)
+        } catch let error as VolumeArchiveExportError {
+            switch error {
+            case .unsupportedVolumeDriver(let driver):
+                throw VolumeContentBrowserError.unsupportedVolumeDriver(driver)
+            case .unsupportedVolumeOptions:
+                throw VolumeContentBrowserError.unsupportedVolumeOptions
+            default:
+                throw error
+            }
         }
     }
 

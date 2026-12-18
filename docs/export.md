@@ -101,9 +101,11 @@ morb export volume <name> --output <path> [--replace]
 
 This is deliberately not a Finder mount or a volume migration/import path. The
 command first reads `GET /volumes/<name>` and accepts only Docker's `local`
-driver. It then finds one already-local image; v1 never pulls a helper image or
-contacts a registry. Morbstack creates an owned, **stopped** helper container
-with only that volume mounted at `/data:ro`, streams
+driver with no custom `Options`. Docker's local driver can also configure NFS,
+CIFS, and host-path mounts; those are rejected so this path never mounts a remote
+share or an arbitrary host path. It then finds one already-local image; v1 never
+pulls a helper image or contacts a registry. Morbstack creates an owned,
+**stopped** helper container with only that volume mounted at `/data:ro`, streams
 `GET /containers/<helper>/archive?path=/data` into the same private atomic
 staging writer, and force-removes the helper before it publishes the completed
 archive. Every error path attempts owned-helper cleanup and discards the staging
