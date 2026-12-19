@@ -600,11 +600,11 @@ struct Sidebar: View {
     @ViewBuilder
     private var sidebarWithStatus: some View {
         if #available(macOS 26.0, *) {
-            sidebarList.safeAreaBar(edge: .bottom, spacing: 0) {
+            sidebarList.safeAreaBar(edge: .bottom, alignment: .leading, spacing: 0) {
                 EngineFooter(model: model)
             }
         } else {
-            sidebarList.safeAreaInset(edge: .bottom, spacing: 0) {
+            sidebarList.safeAreaInset(edge: .bottom, alignment: .leading, spacing: 0) {
                 EngineFooter(model: model)
             }
         }
@@ -629,6 +629,26 @@ struct Sidebar: View {
 
 // MARK: - Engine footer
 
+/// Layout and accessibility contract for the sidebar's bottom engine-status bar.
+///
+/// `safeAreaBar(edge: .bottom)` / `safeAreaInset(edge: .bottom)` place bar content
+/// flush against the sidebar's bottom edge with no built-in padding. Explicit insets
+/// give descenders (such as `"Engine running"`) visible clearance above the window edge
+/// and macOS 26's bottom corner radius across window sizes while keeping the status
+/// separated from scrolled sidebar rows.
+enum EngineFooterLayout {
+    /// Automation handle following `docs/design/ACCESSIBILITY-IDENTIFIERS.md`
+    /// (`app` scope for cross-route chrome under the sidebar).
+    static let accessibilityIdentifier = "app.sidebar.engineStatus"
+
+    /// Insets around the footer label inside the sidebar's bottom safe-area bar.
+    static let contentInsets = EdgeInsets(top: 8, leading: 16, bottom: 12, trailing: 16)
+
+    /// Minimum acceptable clearance between the status label's bottom edge and the
+    /// bottom window edge in real-window geometry checks.
+    static let minimumBottomClearance: CGFloat = 10
+}
+
 /// Concise engine status in the sidebar's system-owned bottom bar.
 ///
 /// The native bar supplies Tahoe's presentation and the sidebar's collapse behavior;
@@ -642,27 +662,32 @@ struct EngineFooter: View {
     var body: some View {
         Label(title, systemImage: symbol)
             .lineLimit(1)
+            .truncationMode(.tail)
             .monospacedDigit()
             .controlSize(.small)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
             .help(tooltip)
             .accessibilityLabel(accessibilityLabel)
             .accessibilityValue(subtitle)
             .accessibilityHint(accessibilityHint)
+            .accessibilityIdentifier(EngineFooterLayout.accessibilityIdentifier)
+            .padding(EngineFooterLayout.contentInsets)
     }
 
-    private var title: String {
+    var title: String {
         model.fixtureProvenance?.footerTitle ?? model.engine.headline
     }
 
-    private var symbol: String {
+    var symbol: String {
         model.fixtureProvenance == nil ? statusSymbol : "testtube.2"
     }
 
-    private var accessibilityLabel: String {
+    var accessibilityLabel: String {
         model.fixtureProvenance?.accessibilityLabel ?? model.engine.headline
     }
 
-    private var accessibilityHint: String {
+    var accessibilityHint: String {
         model.fixtureProvenance == nil ? "Engine status" : "Fixture data provenance"
     }
 
@@ -676,7 +701,7 @@ struct EngineFooter: View {
         }
     }
 
-    private var subtitle: String {
+    var subtitle: String {
         if let fixture = model.fixtureProvenance { return fixture.detail }
         var details = ["VM: \(model.engine.vmState)"]
         if let version = model.engine.version { details.append("morbstackd \(version)") }
@@ -684,7 +709,7 @@ struct EngineFooter: View {
         return details.joined(separator: "\n")
     }
 
-    private var tooltip: String {
+    var tooltip: String {
         if let fixture = model.fixtureProvenance { return fixture.detail }
         let socket = model.engine.reachable ? "Control socket: connected" : "Control socket: unavailable"
         return "\(subtitle)\n\(socket)"
