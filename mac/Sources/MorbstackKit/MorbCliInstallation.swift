@@ -127,6 +127,9 @@ public enum MorbCliInstallation {
         case willCreateAndUse
         case willCreateWithoutChangingCurrent(String)
         case alreadyCurrent
+        /// Registered, but Docker is still on its `default` context (for example after
+        /// an earlier switch failed). Applying the plan makes `morbstack` current.
+        case alreadyRegisteredWillUse
         case alreadyRegisteredWithoutChangingCurrent(String)
         /// A context using Morbstack's reserved name already points at a different
         /// endpoint. Its provenance cannot be determined from Docker's meta.json, so
@@ -180,19 +183,8 @@ public enum MorbCliInstallation {
         let pathRegistration = pathRegistration(
             environment: environment, makeDefault: makeDefault)
         let directSocket = MorbDockerContext.directSocketStatus(environment: environment)
-        let context = MorbDockerContext.status(environment: environment)
-        let contextRegistration: ContextRegistration
-        if context.registered && context.matchesSocket {
-            contextRegistration = context.isCurrent
-                ? .alreadyCurrent
-                : .alreadyRegisteredWithoutChangingCurrent(context.currentContext)
-        } else if context.registered {
-            contextRegistration = .conflictingRegistration(context.registeredHost ?? "an unrecognized endpoint")
-        } else {
-            contextRegistration = context.wouldRefuseUse
-                ? .willCreateWithoutChangingCurrent(context.currentContext)
-                : .willCreateAndUse
-        }
+        let contextRegistration = contextRegistration(
+            for: MorbDockerContext.status(environment: environment))
 
         return Plan(
             docker: docker,
@@ -200,6 +192,24 @@ public enum MorbCliInstallation {
             pathRegistration: pathRegistration,
             contextRegistration: contextRegistration,
             directSocket: directSocket)
+    }
+
+    /// What ``install(environment:makeDefault:reviewedPlan:)`` will do to the Docker
+    /// context. It must agree with `MorbDockerContext.use(force: false)`, which
+    /// switches away from `default` whether or not the context was already registered.
+    static func contextRegistration(for context: MorbDockerContext.Status) -> ContextRegistration {
+        if context.registered && context.matchesSocket {
+            if context.isCurrent { return .alreadyCurrent }
+            return context.wouldRefuseUse
+                ? .alreadyRegisteredWithoutChangingCurrent(context.currentContext)
+                : .alreadyRegisteredWillUse
+        }
+        if context.registered {
+            return .conflictingRegistration(context.registeredHost ?? "an unrecognized endpoint")
+        }
+        return context.wouldRefuseUse
+            ? .willCreateWithoutChangingCurrent(context.currentContext)
+            : .willCreateAndUse
     }
 
     // MARK: - Installation

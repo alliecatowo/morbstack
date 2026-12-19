@@ -1288,6 +1288,8 @@ case "install-cli":
             out("                  Rename or remove it before registering Morbstack.")
         case .alreadyCurrent:
             out("  Docker context: `morbstack` is already registered and current.")
+        case .alreadyRegisteredWillUse:
+            out("  Docker context: already registered; makes `morbstack` current in place of `default`.")
         case .alreadyRegisteredWithoutChangingCurrent(let current):
             out("  Docker context: already registered; leaves explicit current context `\(current)` unchanged.")
         }

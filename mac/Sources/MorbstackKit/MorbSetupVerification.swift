@@ -259,6 +259,12 @@ public enum MorbSetupVerification {
                 status: .pass,
                 detail: "The morbstack context points at Morbstack and is current.")
         }
+        if !context.wouldRefuseUse {
+            return Check(
+                name: "Docker context",
+                status: .warning,
+                detail: "The morbstack context points at Morbstack, but Docker is still on its default context. Review setup again, or run `docker context use morbstack`.")
+        }
         return Check(
             name: "Docker context",
             status: .pass,
