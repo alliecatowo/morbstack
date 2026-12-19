@@ -508,6 +508,13 @@ struct VolumesRootView: View {
                     openDirectory: { path in loadVolumeContents(operationID: operation.id, path: path) },
                     close: { volumeContentBrowser = nil })
             }
+            // A volume removed elsewhere drops the selection. Results for it are
+            // discarded, so close the sheet instead of leaving it loading forever.
+            .onChange(of: selectedVolume?.name) { _, name in
+                if let browser = volumeContentBrowser, browser.volumeName != name {
+                    volumeContentBrowser = nil
+                }
+            }
     }
 
     private var volumeArchiveExportSheetContent: some View {

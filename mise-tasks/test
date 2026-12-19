@@ -12,7 +12,13 @@ cd "${MISE_PROJECT_ROOT:-$PWD}"
 status=0
 
 if [ -d mac/Tests ]; then
-	(cd mac && swift test) || status=1
+	# CI sets a budget so a stalled runner fails with diagnostics (issue #51).
+	# Unset locally, where a cold build can legitimately take much longer.
+	if [ -n "${MORB_SWIFT_TEST_BUDGET:-}" ]; then
+		(cd mac && ../scripts/run-bounded.sh "$MORB_SWIFT_TEST_BUDGET" swift test) || status=1
+	else
+		(cd mac && swift test) || status=1
+	fi
 fi
 
 (cd guest/morbinit && cargo test) || status=1
