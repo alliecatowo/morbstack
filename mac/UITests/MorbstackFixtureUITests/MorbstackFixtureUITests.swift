@@ -156,6 +156,36 @@ final class MorbstackFixtureUITests: XCTestCase {
         secondCommand.click() // Restore the caller's original sidebar state.
     }
 
+    /// Checks that the sidebar engine-status footer clears the bottom window edge at
+    /// 1280 × 800 in light appearance across Containers, Images, and Disk.
+    func testSidebarEngineStatusClearanceAt1280x800InLightAppearance() throws {
+        let app = try launchFixture(appearance: .light, windowSize: "1280x800")
+        try verifySidebarEngineStatusClearance(in: app, evidencePrefix: "light-1280x800")
+    }
+
+    /// Checks that the sidebar engine-status footer clears the bottom window edge at
+    /// 1280 × 800 in dark appearance across Containers, Images, and Disk.
+    func testSidebarEngineStatusClearanceAt1280x800InDarkAppearance() throws {
+        let app = try launchFixture(appearance: .dark, windowSize: "1280x800")
+        try verifySidebarEngineStatusClearance(in: app, evidencePrefix: "dark-1280x800")
+    }
+
+    /// Keeps the sidebar engine status accessible and clear of the bottom window edge
+    /// at the minimum window size (880 × 540) and while scrolling the sidebar list.
+    func testSidebarEngineStatusRemainsClearAndAccessibleAtMinimumSizeAndScroll() throws {
+        let app = try launchFixture(appearance: .light, windowSize: "880x540")
+        try verifySidebarEngineStatusClearance(in: app, evidencePrefix: "light-880x540")
+
+        let sidebarRow = automationElement("app.sidebar.containers", in: app)
+        XCTAssertTrue(sidebarRow.waitForExistence(timeout: 10))
+        sidebarRow.scroll(byDeltaX: 0, deltaY: -120)
+        try assertSidebarEngineStatusClearance(in: app, context: "880x540 scrolled down")
+        attachWindowEvidence(named: "light-880x540-sidebar-scrolled-down", from: app)
+
+        sidebarRow.scroll(byDeltaX: 0, deltaY: 120)
+        try assertSidebarEngineStatusClearance(in: app, context: "880x540 scrolled back up")
+    }
+
     /// A selected record's trailing inspector must remain recoverable from View when a
     /// narrow window moves its toolbar toggle into system overflow. This exercises the
     /// command registered by `InspectorCommands`, not the route's visible glyph.
@@ -618,12 +648,15 @@ final class MorbstackFixtureUITests: XCTestCase {
 
     // MARK: - Fixture launch and route assertions
 
-    private func launchFixture(appearance: Appearance) throws -> XCUIApplication {
+    private func launchFixture(
+        appearance: Appearance,
+        windowSize: String = "1440x900"
+    ) throws -> XCUIApplication {
         let app = XCUIApplication(url: try appBundleURL())
         app.launchArguments = [
             "--tour-fixtures",
             "--appearance", appearance.rawValue,
-            "--window-size", "1440x900",
+            "--window-size", windowSize,
             // Do not inherit an unrelated person's restored window geometry while
             // taking visual evidence.  AppKit consumes this standard argument; the
             // product's LaunchOptions parser safely ignores it.
@@ -649,6 +682,90 @@ final class MorbstackFixtureUITests: XCTestCase {
             banner.waitForExistence(timeout: 10),
             "A --tour-fixtures window must show the non-dismissible fixture provenance banner.")
         return app
+    }
+
+    private let footerClearanceRoutes: [Route] = [
+        Route(sidebarTitle: "Containers", fixtureMarker: "shopfront-api-1"),
+        Route(sidebarTitle: "Images", fixtureMarker: "postgres"),
+        Route(sidebarTitle: "Disk", fixtureMarker: "Build cache"),
+    ]
+
+    private func verifySidebarEngineStatusClearance(
+        in app: XCUIApplication,
+        evidencePrefix: String
+    ) throws {
+        guard let initialRoute = footerClearanceRoutes.first else {
+            throw HarnessError(message: "The footer clearance route list is unexpectedly empty.")
+        }
+
+        try assertFixtureMarker(initialRoute.fixtureMarker, in: app)
+        try assertSidebarEngineStatusClearance(
+            in: app,
+            context: "\(evidencePrefix)-\(initialRoute.sidebarTitle)")
+        attachWindowEvidence(
+            named: "\(evidencePrefix)-\(initialRoute.sidebarTitle)-sidebar-footer",
+            from: app)
+
+        for route in footerClearanceRoutes.dropFirst() {
+            try selectSidebarRoute(route.sidebarTitle, in: app)
+            try assertFixtureMarker(route.fixtureMarker, in: app)
+            try assertSidebarEngineStatusClearance(
+                in: app,
+                context: "\(evidencePrefix)-\(route.sidebarTitle)")
+            attachWindowEvidence(
+                named: "\(evidencePrefix)-\(route.sidebarTitle)-sidebar-footer",
+                from: app)
+        }
+    }
+
+    private func assertSidebarEngineStatusClearance(
+        in app: XCUIApplication,
+        context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        let window = app.windows.firstMatch
+        XCTAssertTrue(
+            window.waitForExistence(timeout: 10),
+            "Window must exist before checking sidebar footer clearance (\(context)).",
+            file: file,
+            line: line)
+
+        let status = automationElement("app.sidebar.engineStatus", in: app)
+        XCTAssertTrue(
+            status.waitForExistence(timeout: 10),
+            "Sidebar engine status must remain addressable (\(context)).",
+            file: file,
+            line: line)
+        XCTAssertFalse(
+            status.frame.isEmpty,
+            "Sidebar engine status must have a non-empty frame (\(context)).",
+            file: file,
+            line: line)
+        XCTAssertGreaterThanOrEqual(
+            window.frame.maxY - status.frame.maxY, 8,
+            "Sidebar engine status must maintain visible clearance above the bottom window edge (\(context)).",
+            file: file,
+            line: line)
+        XCTAssertGreaterThanOrEqual(
+            status.frame.minY, window.frame.minY,
+            "Sidebar engine status must remain inside the window bounds (\(context)).",
+            file: file,
+            line: line)
+        XCTAssertGreaterThanOrEqual(
+            status.frame.minX - window.frame.minX, 8,
+            "Sidebar engine status must stay inset from the leading window edge (\(context)).",
+            file: file,
+            line: line)
+
+        let accessibleText = [status.label, status.value as? String]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        XCTAssertTrue(
+            accessibleText.localizedCaseInsensitiveContains("fixture"),
+            "Sidebar status must expose readable accessibility text (\(context)), got: \(accessibleText)",
+            file: file,
+            line: line)
     }
 
     private func verifyAllRoutes(in app: XCUIApplication, appearance: Appearance) throws {

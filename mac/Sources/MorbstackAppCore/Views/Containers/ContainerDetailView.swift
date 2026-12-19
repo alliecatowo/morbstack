@@ -68,6 +68,29 @@ struct ContainerDetailView: View {
         _details = State(initialValue: preloadedInspectJSON.flatMap(TrackBInspectDetails.init(json:)))
     }
 
+    /// The narrowest width at which the segmented control can show all five titles.
+    private static let titledPickerWidth: CGFloat = 336
+
+    private func tabPicker(iconOnly: Bool) -> some View {
+        Picker("Detail", selection: $tab) {
+            ForEach(TrackBDetailTab.allCases) { candidate in
+                Group {
+                    if iconOnly {
+                        Image(systemName: candidate.symbol)
+                            .accessibilityLabel(candidate.title)
+                            .help(candidate.title)
+                    } else {
+                        Label(candidate.title, systemImage: candidate.symbol)
+                    }
+                }
+                .tag(candidate)
+                .accessibilityIdentifier("containers.detail.tab.\(candidate.rawValue)")
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+
     var body: some View {
         // A selected container is an inspector with five peer representations.
         // Apple's own inspectors — Xcode's, measured — put a segmented control at
@@ -92,15 +115,17 @@ struct ContainerDetailView: View {
         // `AXRadioButton` with the identifier attached, the same resolution
         // XCUITest uses), contrary to this file's previous assumption.
         VStack(spacing: 0) {
-            Picker("Detail", selection: $tab) {
-                ForEach(TrackBDetailTab.allCases) { candidate in
-                    Label(candidate.title, systemImage: candidate.symbol)
-                        .tag(candidate)
-                        .accessibilityIdentifier("containers.detail.tab.\(candidate.rawValue)")
-                }
+            // A segmented control cannot shrink below its titles (about 336pt for
+            // these five). Left alone it widens the whole column past a narrow
+            // inspector, clipping both edges of every tab (#35), so fall back to
+            // symbols when the titles do not fit.
+            ViewThatFits(in: .horizontal) {
+                tabPicker(iconOnly: false)
+                    .frame(
+                        minWidth: Self.titledPickerWidth, idealWidth: Self.titledPickerWidth,
+                        maxWidth: .infinity)
+                tabPicker(iconOnly: true)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .padding(.horizontal)
             .padding(.top, 8)
             .padding(.bottom, 8)

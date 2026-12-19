@@ -267,23 +267,27 @@ struct ContainerOverviewTab: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(container.ports) { port in
-                    LabeledContent(port.containerDisplay) {
-                        VStack(alignment: .leading, spacing: 4) {
+                    // The address and its actions take the full row, not the narrow
+                    // trailing value column, so neither is squeezed or cut off.
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent(port.containerDisplay) {
                             Text(port.hostDisplay ?? "Not Published")
                                 .font(.system(.body, design: .monospaced))
                                 .foregroundStyle(port.hostPort == nil ? .secondary : .primary)
-                            if let address = port.browserAddress {
-                                HStack(spacing: 8) {
-                                    Text(address.absoluteString)
-                                        .font(.system(.body, design: .monospaced))
-                                        .textSelection(.enabled)
-                                    browserAddressActions(for: address)
-                                }
-                            } else if let reason = port.browserAddressUnavailableReason {
-                                Text(reason)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
+                        }
+                        if let address = port.browserAddress {
+                            Text(address.absoluteString)
+                                .font(.system(.body, design: .monospaced))
+                                .textSelection(.enabled)
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                            browserAddressActions(for: address)
+                                .fixedSize()
+                        } else if let reason = port.browserAddressUnavailableReason {
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -294,6 +298,7 @@ struct ContainerOverviewTab: View {
             // One sentence: which bindings a browser action will open, and that
             // Morbstack never probes the service to decide. Was two.
             Text("Browser actions open only Docker-reported TCP bindings on loopback addresses — Morbstack never probes the service.")
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
