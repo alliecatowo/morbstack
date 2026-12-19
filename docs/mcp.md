@@ -74,14 +74,15 @@ entries.
 
 ### Limitations
 
-Cited by `Audit.swift`. Two, stated honestly:
+Cited by `Audit.swift`.
 
-1. **A failed write is swallowed, and the record is lost.** A tool call that already succeeded or
-   failed on its own terms must not be re-reported to the client as broken because *logging* it hit
-   a snag. That is the right trade, and it is still a real gap: the log is evidence, not a ledger.
-2. **The log stores up to 500 characters of tool output.** With `inspect:env` granted, that means
-   `Config.Env` values can land in it. Filed as SEC-4 — the fix is a ruling about what the log is
-   *for*, not a patch.
+**A failed write is swallowed, and the record is lost.** A tool call that already succeeded or
+failed on its own terms must not be re-reported to the client as broken because *logging* it hit
+a snag. That is the right trade, and it is still a real gap: the log is evidence, not a ledger.
+
+Arguments are recorded with values under credential-looking names redacted, and `env` and
+`build_args` values redacted wholesale. Secrets placed anywhere else, such as inside an exec
+command line, are recorded as sent. Successful tool output is described by size, never stored.
 
 ## MCP-1 — what a `/` in an identifier used to do
 
