@@ -2,7 +2,7 @@
 name = "morbinit"
 # Milestone-suffixed per the shared contract: everything in Morbstack is
 # 0.1.0-m0. src/main.rs reads this via CARGO_PKG_VERSION.
-version = "0.1.1-m0"
+version = "0.1.2-m0"
 edition = "2021"
 description = "Morbstack guest PID 1 (Linux init) — mounts, service supervisor, vsock control server."
 license = "Apache-2.0"
