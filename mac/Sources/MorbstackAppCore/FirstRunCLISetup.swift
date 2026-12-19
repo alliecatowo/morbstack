@@ -163,7 +163,7 @@ final class FirstRunCLISetupModel {
         let needsContextRegistration: Bool
         switch plan.contextRegistration {
         case .willCreateAndUse, .willCreateWithoutChangingCurrent,
-             .conflictingRegistration:
+             .alreadyRegisteredWillUse, .conflictingRegistration:
             needsContextRegistration = true
         case .alreadyCurrent, .alreadyRegisteredWithoutChangingCurrent:
             needsContextRegistration = false
@@ -826,6 +826,8 @@ private extension MorbCliInstallation.ContextRegistration {
             return "Registers morbstack and leaves the named context \(current) current."
         case .alreadyCurrent:
             return "The morbstack context is already registered and current."
+        case .alreadyRegisteredWillUse:
+            return "Morbstack is registered; makes it current because Docker uses its default context."
         case .alreadyRegisteredWithoutChangingCurrent(let current):
             return "Morbstack is registered; the named context \(current) stays current."
         case .conflictingRegistration(let endpoint):
