@@ -9,7 +9,7 @@ import Foundation
 /// in-guest `morbinit` — reports the same version for a given milestone build.
 public enum MorbVersion {
     /// Semantic version plus milestone suffix, e.g. `0.1.0-m0`.
-    public static let string = "0.1.1-m0"
+    public static let string = "0.1.2-m0"
 
     /// The oldest guest `morbinit` this daemon knows how to talk to.
     ///

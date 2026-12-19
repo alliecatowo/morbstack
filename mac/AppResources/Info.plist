@@ -39,9 +39,9 @@
 	<!-- Kept in step with MorbVersion.string by `make app`, which rewrites both
 	     version keys from the Swift source at assembly time. -->
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.1</string>
+	<string>0.1.2</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.1</string>
+	<string>0.1.2</string>
 
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
