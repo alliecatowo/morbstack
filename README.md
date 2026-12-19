@@ -16,6 +16,7 @@ app — is thin, native Swift glue.
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/alliecatowo/morbstack/actions/workflows/ci.yml/badge.svg)](https://github.com/alliecatowo/morbstack/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/alliecatowo/morbstack?include_prereleases&sort=semver)](https://github.com/alliecatowo/morbstack/releases)
 ![macOS 26+](https://img.shields.io/badge/macOS-26%2B-lightgrey)
 ![Apple Silicon](https://img.shields.io/badge/arch-Apple%20Silicon-lightgrey)
 
