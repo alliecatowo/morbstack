@@ -108,7 +108,7 @@ public enum VolumeContentBrowserError: Error, CustomStringConvertible, Localized
         case .unsupportedVolumeOptions:
             return "refusing to browse a local-driver volume with custom mount options; only default Docker-managed local volumes are supported"
         case .helperImageUnavailable:
-            return "no already-local image is available for the temporary read-only volume helper; browsing never pulls an image"
+            return "no already-local image is available for the temporary read-only volume helper; browsing never pulls an image. Pull or build any image, then retry"
         case .pathNotFound:
             return "that path no longer exists in the volume"
         case .pathIsNotADirectory:

@@ -158,7 +158,13 @@ jobs:
       # Runs BOTH suites and fails if either did. Not `... | tail`: a pipeline
       # reports the exit status of its last command, which would mask a failing
       # suite behind a successful `tail`.
+      # The test target is already built, so this normally takes under a
+      # minute. The Swift budget prints diagnostics and fails; the step
+      # timeout is the backstop for anything else, including the Rust suite.
       - name: Test
+        timeout-minutes: 20
+        env:
+          MORB_SWIFT_TEST_BUDGET: "600"
         run: mise run test
 
   # ---------------------------------------------------------------------
@@ -222,6 +228,9 @@ jobs:
           shellcheck scripts/*.sh scripts/git-hooks/pre-commit
           shellcheck --shell=bash mise-tasks/*
           shellcheck integrations/shell/morb.bash
+
+      - name: Bounded-runner checks
+        run: scripts/test-run-bounded.sh
 
       # Bash is available on the runner; zsh is ensured above. Fish parsing is
       # optional because fish is not installed on the hosted Ubuntu image.
