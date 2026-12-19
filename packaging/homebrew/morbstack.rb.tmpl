@@ -10,11 +10,12 @@ cask "morbstack" do
 
   url "https://github.com/alliecatowo/morbstack/releases/download/v#{version}/Morbstack-#{version}-macos-arm64.zip"
   name "Morbstack"
-  desc "Native macOS Docker engine and container runtime built on Virtualization.framework"
+  desc "Native Docker engine and container runtime built on Virtualization.framework"
   homepage "https://github.com/alliecatowo/morbstack"
 
-  depends_on macos: ">= :tahoe"
   depends_on arch: :arm64
+  # A bare symbol means "this release or newer" (the comparator defaults to >=).
+  depends_on macos: :tahoe
 
   app "Morbstack.app"
   binary "#{appdir}/Morbstack.app/Contents/MacOS/morb"
@@ -23,9 +24,10 @@ cask "morbstack" do
   # Program account behind this project). Without this, Gatekeeper blocks first
   # launch, since brew --cask quarantines installed apps. Scoped to
   # Morbstack.app only.
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Morbstack.app"]
+  postflight_steps do
+    run "/usr/bin/xattr",
+        args:           ["-dr", "com.apple.quarantine", "{{appdir}}/Morbstack.app"],
+        writable_paths: ["{{appdir}}/Morbstack.app"]
   end
 
   zap trash: [
