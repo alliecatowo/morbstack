@@ -270,4 +270,19 @@ extension MCPInputValidationTests {
             MCPServer.auditSummary(of: result),
             "denied: container_exec needs an explicit grant")
     }
+
+    /// Build args carry credentials under names no keyword list knows.
+    func testEnvironmentLikeArgumentsAreRedactedWholesaleWhateverTheirShape() throws {
+        let arguments: [String: Any] = [
+            "tag": "app:dev",
+            "build_args": ["DATABASE_URL": "postgres://user:hunter2@db/app"],
+            "env": ["DATABASE_URL=postgres://user:hunter2@db/app"],
+        ]
+
+        let redacted = try XCTUnwrap(Redactor.redact(arguments) as? [String: Any])
+
+        XCTAssertEqual(redacted["tag"] as? String, "app:dev")
+        XCTAssertEqual(redacted["build_args"] as? [String: String], ["DATABASE_URL": "[redacted]"])
+        XCTAssertEqual(redacted["env"] as? String, "[redacted]")
+    }
 }

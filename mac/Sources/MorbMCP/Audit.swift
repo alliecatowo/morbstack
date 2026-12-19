@@ -30,18 +30,24 @@ public enum Redactor {
     /// read; one that under-redacts has already done the damage.
     private static let sensitiveSubstrings = ["password", "token", "secret", "key", "auth"]
 
+    /// Arguments whose values are all treated as secrets.
+    private static let valueMapKeys: Set<String> = ["env", "build_args"]
+
     /// Redacts `value` recursively. `key` is the JSON key `value` was found
     /// under in its parent object, `nil` at the root.
     public static func redact(_ value: Any, key: String? = nil) -> Any {
-        if let dictionary = value as? [String: Any] {
-            // An `env` map is redacted wholesale rather than per-name: secrets in
-            // environment variables live under names a keyword list will never
-            // fully anticipate (`DATABASE_URL`, `NPM_TOKEN`, a bespoke deploy
-            // credential), and every one of those values is exactly as sensitive
-            // as the ones the substring list happens to catch.
-            if let key, key.lowercased() == "env" {
+        // `env` and `build_args` are redacted wholesale rather than per-name:
+        // secrets in them live under names a keyword list will never fully
+        // anticipate (`DATABASE_URL`, `NPM_TOKEN`, a bespoke deploy credential).
+        // Any other shape a client sends under these keys is still recorded in the
+        // log before the tool rejects or ignores it, so it is dropped entirely.
+        if let key, valueMapKeys.contains(key.lowercased()) {
+            if let dictionary = value as? [String: Any] {
                 return dictionary.mapValues { _ in "[redacted]" }
             }
+            return "[redacted]"
+        }
+        if let dictionary = value as? [String: Any] {
             var out: [String: Any] = [:]
             for (dictionaryKey, dictionaryValue) in dictionary {
                 out[dictionaryKey] = looksSensitive(dictionaryKey)
