@@ -199,7 +199,7 @@ enum PaletteCommandBuilder {
                     title: "Remove \(reference)",
                     subtitle: image.containersUsing > 0
                         ? "In use by \(image.containersUsing) container\(image.containersUsing == 1 ? "" : "s")"
-                        : "Frees \(size)",
+                        : (image.containersUsing < 0 ? "Usage unavailable · \(size)" : "Frees \(size)"),
                     symbol: "trash",
                     kind: .image,
                     keywords: "\(reference) remove delete rmi \(image.shortID)",

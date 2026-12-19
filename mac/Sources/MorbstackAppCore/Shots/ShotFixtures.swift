@@ -227,7 +227,8 @@ enum ShotFixtures {
             composeService: service,
             ports: ports,
             createdAt: created,
-            isKubernetesManaged: kubernetesManaged)
+            isKubernetesManaged: kubernetesManaged,
+            imageID: imageID(image))
     }
 
     private static func port(host: Int?, container: Int, proto: String = "tcp") -> PortMapping {

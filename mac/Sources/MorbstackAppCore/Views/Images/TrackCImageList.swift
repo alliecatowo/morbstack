@@ -99,23 +99,18 @@ enum TrackCImageList {
 
 // MARK: - Selected-image dependencies
 
-/// The container relationship shown by the selected-image inspector.
+/// The container relationship shown by the Images table and selected-image inspector.
 ///
-/// Docker's image list supplies the authoritative reference count, while the container
-/// inventory can supply names only when a container's image reference exactly matches a
-/// current tag or the full image ID. Retagging and independently refreshed inventories
-/// can make those two views disagree, so the UI represents that disagreement instead of
-/// inventing a complete dependency list.
+/// Docker's `/images/json` omits `Containers` (`-1`) unless `shared-size` is requested,
+/// while `/containers/json?all=1` carries every running and stopped container along with
+/// its immutable `ImageID`. When `/images/json` omits the count, `TrackCImageInspector`
+/// reconciles usage from the loaded container inventory so the table's "In use" column
+/// and the inspector's "Container References" section report the same truth, while still
+/// keeping an unavailable container inventory (`nil`) distinct from `0`.
 enum TrackCImageInspector {
 
-    /// Shown wherever a container-use fact would be if the Disk scan had run.
-    /// Matches `TrackCVolumeInspector.unscannedValue`: "not reported" reads as Docker
-    /// having no answer, when the truth is that nobody has asked it yet.
-    static let unscannedValue = "Not scanned yet"
-
     enum ContainerUsage: Equatable {
-        /// Docker omitted the image's `Containers` count. The names, if any, are still
-        /// exact matches from the current container inventory, not a total.
+        /// Neither Docker's image list nor the container inventory reported usage.
         case unreported(known: [ContainerSummary])
         case none
         case complete([ContainerSummary])
@@ -127,20 +122,115 @@ enum TrackCImageInspector {
         case inconsistent(known: [ContainerSummary], reported: Int)
     }
 
-    static func containerUsage(
+    struct UsageCellDisplay: Equatable, Sendable {
+        let text: String
+        let accessibilityLabel: String
+        let help: String
+        let isUnavailable: Bool
+    }
+
+    /// Containers from `containers` that reference `image` (running and stopped alike,
+    /// matching Docker's image-dependency semantics).
+    ///
+    /// When Docker supplied `container.imageID`, that immutable ID is authoritative: it
+    /// continues matching after a tag moves or becomes dangling, and never false-matches
+    /// a newer image that later took the same `repo:tag`. When `container.imageID` is
+    /// absent (for example in minimal fixtures), fall back to an exact match against
+    /// `image.id` or one of the image's current non-dangling `repoTags`.
+    static func referencingContainers(
         for image: ImageSummary,
         in containers: [ContainerSummary]
-    ) -> ContainerUsage {
+    ) -> [ContainerSummary] {
         let currentReferences = Set(
             image.repoTags.filter { !$0.isEmpty && $0 != "<none>:<none>" }
         )
-        let known = containers.filter { container in
-            container.image == image.id || currentReferences.contains(container.image)
+        return containers.filter { container in
+            if let containerImageID = container.imageID, !containerImageID.isEmpty {
+                return containerImageID == image.id
+            }
+            return container.image == image.id || currentReferences.contains(container.image)
+        }
+    }
+
+    /// Resolves the image's container reference count using consistent semantics across
+    /// the Images table, sorting, pruning, confirmations, and inspector.
+    ///
+    /// When Docker's image endpoint explicitly reported a non-negative count, that count
+    /// is retained. When `/images/json` omitted it (`-1`), the full container inventory
+    /// (`/containers/json?all=1`) supplies the exact count, with a Disk scan's count
+    /// (already merged into `containersUsing`) as the fallback. Returns `nil` only when
+    /// no source could report usage, keeping unavailable data distinct from zero.
+    static func effectiveContainerCount(
+        for image: ImageSummary,
+        in containers: [ContainerSummary]?
+    ) -> Int? {
+        let rawReported = image.reportedContainersUsing ?? image.containersUsing
+        if rawReported >= 0 {
+            return rawReported
+        }
+        guard let containers else {
+            return image.containersUsing >= 0 ? image.containersUsing : nil
+        }
+        return referencingContainers(for: image, in: containers).count
+    }
+
+    static func reconcileUsage(
+        in images: [ImageSummary],
+        using containers: [ContainerSummary]?
+    ) -> [ImageSummary] {
+        images.map { image in
+            var updated = image
+            let rawReported = image.reportedContainersUsing ?? image.containersUsing
+            if rawReported >= 0 {
+                updated.containersUsing = rawReported
+            } else {
+                updated.reportedContainersUsing = rawReported
+                if let containers {
+                    updated.containersUsing = referencingContainers(for: image, in: containers).count
+                } else {
+                    updated.containersUsing = -1
+                }
+            }
+            return updated
+        }
+    }
+
+    static func usageCellDisplay(
+        for image: ImageSummary,
+        in containers: [ContainerSummary]?
+    ) -> UsageCellDisplay {
+        guard let count = effectiveContainerCount(for: image, in: containers) else {
+            return UsageCellDisplay(
+                text: "—",
+                accessibilityLabel: "Container usage unavailable",
+                help: "Container usage is unavailable; refresh to retry",
+                isUnavailable: true)
+        }
+        if count == 0 {
+            return UsageCellDisplay(
+                text: "0",
+                accessibilityLabel: "Used by no containers",
+                help: "Used by no containers",
+                isUnavailable: false)
+        }
+        let description = "Used by \(count) container\(count == 1 ? "" : "s")"
+        return UsageCellDisplay(
+            text: "\(count)",
+            accessibilityLabel: description,
+            help: description,
+            isUnavailable: false)
+    }
+
+    static func containerUsage(
+        for image: ImageSummary,
+        in containers: [ContainerSummary]?
+    ) -> ContainerUsage {
+        let known = containers.map { referencingContainers(for: image, in: $0) } ?? []
+        guard let effectiveCount = effectiveContainerCount(for: image, in: containers) else {
+            return .unreported(known: [])
         }
 
-        switch image.containersUsing {
-        case ..<0:
-            return .unreported(known: known)
+        switch effectiveCount {
         case 0 where known.isEmpty:
             return .none
         case 0:
@@ -150,7 +240,7 @@ enum TrackCImageInspector {
         case let reported where known.count < reported:
             return .incomplete(known: known, reported: reported)
         default:
-            return .inconsistent(known: known, reported: image.containersUsing)
+            return .inconsistent(known: known, reported: effectiveCount)
         }
     }
 }

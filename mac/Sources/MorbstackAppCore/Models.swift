@@ -571,6 +571,11 @@ struct ContainerSummary: Identifiable, Sendable, Hashable {
     /// alike — with `io.kubernetes.docker.type`, so this is a label fact from
     /// `/containers/json`, not a name-prefix guess.
     var isKubernetesManaged: Bool = false
+    /// The immutable Docker image ID (`sha256:...`) reported by `/containers/json`,
+    /// when present. Preserving it alongside `image` lets the Images screen match
+    /// containers to their exact local image even when a tag moved, was removed, or
+    /// used an alternate spelling (for example `nginx` vs `nginx:latest`).
+    var imageID: String? = nil
 
     var isRunning: Bool { state == "running" }
 
@@ -632,7 +637,7 @@ struct ImageSummary: Identifiable, Sendable, Hashable {
     var repoTags: [String]
     var size: Int64
     var createdAt: Date
-    /// How many containers reference this image (`-1` when the engine did not say).
+    /// How many containers reference this image (`-1` when unavailable).
     var containersUsing: Int
 
     /// The platform the image was built for, when it is known.
@@ -643,6 +648,10 @@ struct ImageSummary: Identifiable, Sendable, Hashable {
     /// Rendering `nil` as anything other than blank would put a confident answer where
     /// the honest one is silence.
     var architecture: ImageArchitecture?
+    /// The raw `Containers` count from Docker's image endpoint when `containersUsing`
+    /// was reconciled from Docker's container inventory (`nil` when `containersUsing`
+    /// itself is the raw image-endpoint value).
+    var reportedContainersUsing: Int? = nil
 
     var shortID: String {
         let stripped = id.hasPrefix("sha256:") ? String(id.dropFirst(7)) : id
@@ -868,10 +877,8 @@ struct DiskUsage: Sendable, Equatable {
     var volumeUsage: [String: VolumeUsageData] = [:]
     /// Per-image container count from the same `/system/df` scan, keyed by image ID.
     /// `GET /images/json` reports `Containers` as `-1` ("not requested") on every engine
-    /// this app has been tested against; `/system/df` already computes the real count
-    /// internally to size its reclaimable-images total, so it is the only source the
-    /// Images screen has. Merged into ``ImageSummary`` after a Disk scan, the same as
-    /// `volumeUsage`.
+    /// this app has been tested against. The Images screen counts from the container
+    /// inventory, and merges this into ``ImageSummary`` only when that is unavailable.
     var imageUsage: [String: Int] = [:]
 
     struct VolumeUsageData: Sendable, Equatable {
@@ -1455,6 +1462,8 @@ extension ContainerSummary {
             return name
         })).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
 
+        let normalizedImageID = wire.ImageID.flatMap { $0.isEmpty ? nil : $0 }
+
         self.init(
             id: wire.Id,
             names: names,
@@ -1467,7 +1476,8 @@ extension ContainerSummary {
             ports: ports,
             createdAt: Date(timeIntervalSince1970: wire.Created ?? 0),
             volumeNames: volumeNames,
-            isKubernetesManaged: labels["io.kubernetes.docker.type"] != nil)
+            isKubernetesManaged: labels["io.kubernetes.docker.type"] != nil,
+            imageID: normalizedImageID)
     }
 }
 

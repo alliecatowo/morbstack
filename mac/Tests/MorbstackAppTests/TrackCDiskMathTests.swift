@@ -397,6 +397,20 @@ final class TrackCDiskMathTests: XCTestCase {
         XCTAssertEqual(preview.knownBytes, 1_000, "kept bytes must not be promised as freed")
     }
 
+    func testADanglingLayerWithUnavailableUsageIsNotOfferedForRemoval() {
+        let images = [
+            image(id: "sha256:unknown", tags: [], size: 3_000, used: -1),
+            image(id: "sha256:free", tags: [], size: 1_000, used: 0),
+        ]
+
+        let preview = TrackCDiskMath.prunePreview(
+            target: .images, usage: nil, containers: [], images: images, volumes: [])
+
+        XCTAssertEqual(preview.items.map(\.id), ["sha256:free"])
+        XCTAssertEqual(preview.kept.map(\.id), ["sha256:unknown"])
+        XCTAssertEqual(preview.knownBytes, 1_000, "unavailable usage must not be promised as freed")
+    }
+
     func testVolumePruneRemovesAnonymousVolumesAndSpellsOutTheNamedOnesItKeeps() {
         let volumes = [
             volume(name: anonymousName, size: 700, refCount: 0),

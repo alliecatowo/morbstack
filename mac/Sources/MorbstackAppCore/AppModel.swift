@@ -96,11 +96,10 @@ struct LaunchOptions: Sendable, Equatable {
     var projectLogs: String?
 
     /// `--tour-warm-disk-scan` — run `refreshDisk()` once at launch regardless of the
-    /// selected route. The Images and Volumes "In use"/"Size" columns are merged in
-    /// from the most recent `/system/df` scan (`AppModel.mergeImageUsageFromDisk`,
-    /// `mergeVolumeUsageFromDisk`), which ordinarily only happens on a visit to Disk —
-    /// so a tour launch straight into Images or Volumes would otherwise show every row
-    /// as unscanned, which is honest for a fresh launch but not representative of the
+    /// selected route. The Volumes "In use"/"Size" columns are merged in from the most
+    /// recent `/system/df` scan (`AppModel.mergeVolumeUsageFromDisk`), which ordinarily
+    /// only happens on a visit to Disk — so a tour launch straight into Volumes would
+    /// otherwise show every row as unscanned, which is honest for a fresh launch but not representative of the
     /// ordinary, already-used session those routes are normally seen in.
     var warmDiskScan = false
 
@@ -211,6 +210,10 @@ final class AppModel {
 
     var engine: EngineStatus = .unknown
     var containers: [ContainerSummary] = []
+    /// `true` once `listContainers(all: true)` has succeeded on the most recent refresh
+    /// for the current running engine session. Distinguishes an empty container list (`0`)
+    /// from an unavailable/failed container inventory (`nil`).
+    var hasLoadedContainers = false
     var images: [ImageSummary] = []
     var volumes: [VolumeSummary] = []
     var networks: [NetworkSummary] = []
@@ -427,6 +430,7 @@ final class AppModel {
     /// the user can click on.
     private func clearEngineData() {
         containers = []
+        hasLoadedContainers = false
         images = []
         volumes = []
         networks = []
@@ -465,13 +469,16 @@ final class AppModel {
 
         if let newContainers {
             containers = sortForDisplay(preservingStartedAt(in: newContainers))
+            hasLoadedContainers = true
             resolveStartedAt(for: containers)
+        } else {
+            hasLoadedContainers = false
         }
         if let newImages { images = newImages }
+        reconcileImageUsage()
         if let newVolumes { volumes = newVolumes }
         if let newNetworks { networks = newNetworks }
         mergeVolumeUsageFromDisk()
-        mergeImageUsageFromDisk()
 
         resolvePendingTourContainer()
 
@@ -530,16 +537,27 @@ final class AppModel {
     }
 
     /// `GET /images/json` reports `Containers` as `-1` on every engine this app has
-    /// been tested against, so the "In use" column comes from the most recent
-    /// `/system/df` scan instead — the same pattern as `mergeVolumeUsageFromDisk()`.
-    /// Only fills a still-unreported (`< 0`) count: a scan is a point-in-time fact and
-    /// must never overwrite whatever `refreshAll()` most recently learned directly.
+    /// been tested against, so the "In use" column is reconciled from the container
+    /// inventory. The most recent `/system/df` scan is only a fallback for when that
+    /// inventory could not be loaded: it fills a still-unreported (`< 0`) count and
+    /// never overwrites one, because a scan is a point-in-time fact.
     private func mergeImageUsageFromDisk() {
         guard let usage = disk?.imageUsage, !usage.isEmpty else { return }
         for index in images.indices {
             guard images[index].containersUsing < 0, let count = usage[images[index].id] else { continue }
             images[index].containersUsing = count
         }
+    }
+
+    /// Reconciles image container-reference counts with `/containers/json?all=1`.
+    ///
+    /// Reconciling from the full container inventory keeps the Images table, sorting,
+    /// prune previews, removal confirmations, command palette, and Container References
+    /// inspector consistent, while keeping `-1` (unavailable) distinct from `0` when
+    /// neither the inventory nor a Disk scan can supply a count.
+    private func reconcileImageUsage() {
+        images = TrackCImageInspector.reconcileUsage(in: images, using: containerInventory)
+        mergeImageUsageFromDisk()
     }
 
     /// Re-reads the BuildKit cache record list, the same endpoint `refreshDisk()` uses.
@@ -708,6 +726,7 @@ final class AppModel {
         case .remove:
             containers.remove(at: index)
             if selectedContainerID == id { selectedContainerID = nil }
+            reconcileImageUsage()
         case .start:
             containers[index].state = "running"
             containers[index].status = "Up less than a second"
@@ -922,6 +941,7 @@ final class AppModel {
         case "destroy":
             containers.remove(at: index)
             if selectedContainerID == id { selectedContainerID = nil }
+            reconcileImageUsage()
         case "rename":
             if let name = event.attributes["name"] {
                 containers[index].displayName = name
@@ -1013,6 +1033,12 @@ final class AppModel {
     }
 
     // MARK: - Derived
+
+    /// The current container inventory when loaded from `/containers/json?all=1`,
+    /// or `nil` when unavailable.
+    var containerInventory: [ContainerSummary]? {
+        hasLoadedContainers ? containers : nil
+    }
 
     /// The containers list grouped into compose projects, for the Stacks screen.
     var composeGroups: [ComposeGroup] { containers.groupedByComposeProject() }
