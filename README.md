@@ -95,7 +95,7 @@ documented as a macOS platform floor, not glossed over as fixed.
 ## Status: pre-release (milestone M0)
 
 Morbstack is not yet daily-driver ready. An ad-hoc-signed, unnotarized Apple
-Silicon `v0.1.0-m0` prerelease ZIP (`Morbstack.app`) and local source builds
+Silicon `v0.1.1-m0` prerelease ZIP (`Morbstack.app`) and local source builds
 are covered under "Install" below, and real gaps remain — read this section
 before trying it, not after something breaks.
 
@@ -133,9 +133,9 @@ clean-profile VM pass is marked that way rather than promoted to a claim.
 
 **What does not work yet** — the honest list, not softened:
 
-- **No Developer ID-signed or notarized DMG.** The `v0.1.0-m0` prerelease
+- **No Developer ID-signed or notarized DMG.** The `v0.1.1-m0` prerelease
   ships an ad-hoc-signed, unnotarized Apple Silicon ZIP
-  (`Morbstack-0.1.0-m0-macos-arm64.zip`), so Gatekeeper blocks first launch
+  (`Morbstack-0.1.1-m0-macos-arm64.zip`), so Gatekeeper blocks first launch
   until you explicitly allow it (see "Install" below).
 - **No `morb.local` domains or general split-DNS integration.**
   `host.docker.internal` and `gateway.docker.internal` are wired to resolve to
@@ -215,10 +215,10 @@ under Accessibility before it can drive the app. See
 
 ## Install
 
-### Pre-release ZIP (`v0.1.0-m0`, Apple Silicon)
+### Pre-release ZIP (`v0.1.1-m0`, Apple Silicon)
 
-Download `Morbstack-0.1.0-m0-macos-arm64.zip` and `checksums.txt` from the
-[`v0.1.0-m0` prerelease](https://github.com/alliecatowo/morbstack/releases/tag/v0.1.0-m0)
+Download `Morbstack-0.1.1-m0-macos-arm64.zip` and `checksums.txt` from the
+[`v0.1.1-m0` prerelease](https://github.com/alliecatowo/morbstack/releases/tag/v0.1.1-m0)
 (Apple Silicon, macOS 26+). The archive contains `Morbstack.app`
 (`MorbstackApp`, `morbstackd`, `morb`), the bundled upstream `docker`, Compose,
 and Buildx binaries, and the versioned runtime payload (kernel, initramfs, and
@@ -286,7 +286,7 @@ For a host-only debug build (`morbstackd`, `morb`, and host-arch `morbinit`, no
 
 ## Running
 
-If you installed `Morbstack.app` from the `v0.1.0-m0` prerelease ZIP or
+If you installed `Morbstack.app` from the `v0.1.1-m0` prerelease ZIP or
 `mise run app`, launch the app, complete the first-run CLI setup, and run the
 `docker` commands at the end of this section (do not also run
 `mise run run-daemon` while the app's daemon is active, as both share

@@ -139,7 +139,13 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" --clobber ./artifacts/*
           else
-            gh release create "$tag" ./artifacts/* --target "$GITHUB_SHA" --title "Morbstack ${VERSION}" --notes "$notes" --prerelease
+            # --target on an existing tag gets HTTP 403 if main's workflows have moved on.
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              source_ref=(--verify-tag)
+            else
+              source_ref=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$tag" ./artifacts/* "${source_ref[@]}" --title "Morbstack ${VERSION}" --notes "$notes" --prerelease
           fi
 
   update-homebrew:
