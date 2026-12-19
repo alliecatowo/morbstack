@@ -518,7 +518,8 @@ enum TrackCDiskMath {
     private static func imagePreview(_ images: [ImageSummary]) -> TrackCPrunePreview {
         let dangling = images.filter(\.isDangling).sorted { $0.size > $1.size }
         let untaggedButUsed = dangling.filter { $0.containersUsing > 0 }
-        let removable = dangling.filter { $0.containersUsing <= 0 }
+        let usageUnavailable = dangling.filter { $0.containersUsing < 0 }
+        let removable = dangling.filter { $0.containersUsing == 0 }
 
         return TrackCPrunePreview(
             target: .images,
@@ -534,6 +535,12 @@ enum TrackCDiskMath {
                     id: $0.id,
                     title: $0.shortID,
                     detail: "in use by \($0.containersUsing) container\($0.containersUsing == 1 ? "" : "s")",
+                    bytes: $0.size)
+            } + usageUnavailable.map {
+                TrackCPruneItem(
+                    id: $0.id,
+                    title: $0.shortID,
+                    detail: "usage unavailable — Docker keeps images referenced by containers",
                     bytes: $0.size)
             },
             knownBytes: removable.reduce(Int64(0)) { $0 + max(0, $1.size) },

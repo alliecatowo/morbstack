@@ -185,14 +185,11 @@ merged into one `Divider`-sectioned menu (UI-054).
 
 ![Images](images.png)
 
-31 images, 4.99 GB, 2 dangling. **In use** now shows real counts (0, 2, 8, 9…) instead of an
-em-dash in every row — but only because this capture ran with `--tour-warm-disk-scan`, which
-fires the same `/system/df` fetch a visit to Disk would. `GET /images/json` reports every
-container count as `-1` on this engine, so the column is filled in from the most recent Disk
-scan the same way Volumes' Size/In use columns are (`AppModel.mergeImageUsageFromDisk`); a
-session that opens straight into Images without ever visiting Disk still shows every row as
-unscanned, which is the honest state and the reason TASKS.md's TASTE-5 is still open rather than
-closed by this screen alone.
+31 images, 4.99 GB, 2 dangling. **In use** shows real counts (0, 2, 8, 9…). `GET /images/json`
+reports every container count as `-1` on this engine, so the app counts references from the full
+container inventory, running and stopped, and falls back to the most recent Disk scan only when
+that inventory could not be loaded. This capture was taken with `--tour-warm-disk-scan`, before
+the inventory became the primary source.
 
 ### Disk
 

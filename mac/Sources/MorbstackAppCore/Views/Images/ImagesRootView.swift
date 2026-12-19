@@ -152,7 +152,7 @@ struct ImagesRootView: View {
     }
 
     private var danglingBytes: Int64 {
-        TrackCImageList.totalSize(model.images.filter { $0.isDangling && $0.containersUsing <= 0 })
+        TrackCImageList.totalSize(model.images.filter { $0.isDangling && $0.containersUsing == 0 })
     }
 
     private var selectedImage: ImageSummary? {
@@ -929,24 +929,19 @@ struct ImagesRootView: View {
 
     @ViewBuilder
     private func usageCell(_ image: ImageSummary) -> some View {
-        // `-1` means `/images/json` didn't carry a count and the Disk scan hasn't
-        // filled it in yet (`AppModel.mergeImageUsageFromDisk`) — not the same fact as
-        // zero, and it must not render as a confident "unused". Same vocabulary as the
-        // Volumes "In use" column, which has the identical two-source shape.
-        if image.containersUsing < 0 {
-            Text("—")
+        let display = TrackCImageInspector.usageCellDisplay(
+            for: image,
+            in: model.containerInventory)
+        if display.isUnavailable {
+            Text(display.text)
                 .foregroundStyle(.tertiary)
-                .accessibilityLabel(TrackCImageInspector.unscannedValue)
-                .help("In-use counts come from the Disk scan. Open Disk to compute them.")
-        } else if image.containersUsing == 0 {
-            Text("0")
-                .monospacedDigit()
-                .accessibilityLabel("Used by no containers")
-                .help("Used by no containers")
+                .accessibilityLabel(display.accessibilityLabel)
+                .help(display.help)
         } else {
-            Text("\(image.containersUsing)")
+            Text(display.text)
                 .monospacedDigit()
-                .help("Used by \(image.containersUsing) container\(image.containersUsing == 1 ? "" : "s")")
+                .accessibilityLabel(display.accessibilityLabel)
+                .help(display.help)
         }
     }
 
@@ -1076,42 +1071,41 @@ struct ImagesRootView: View {
         }
     }
 
-    /// Image-list `Containers` is the source of truth for the count. Container names
-    /// are shown only when the separate inventory still has an exact image ID or tag
-    /// reference; retagging and refresh skew become an honest reconciliation message.
+    /// Reconciles the selected image's usage count with the container inventory so the
+    /// Images table's "In use" column and "Container References" agree. When `/images/json`
+    /// omits `Containers` (`-1`), the full container inventory supplies both the count and
+    /// the exact container list; only when neither source is available is usage shown as
+    /// unavailable rather than zero.
     @ViewBuilder
     private func containerReferencesSection(for image: ImageSummary) -> some View {
-        let usage = TrackCImageInspector.containerUsage(for: image, in: model.containers)
+        let usage = TrackCImageInspector.containerUsage(for: image, in: model.containerInventory)
 
         Section("Container References") {
             switch usage {
             case .unreported(let known):
-                // `image.containersUsing < 0` means the Disk scan that fills it in
-                // (`AppModel.mergeImageUsageFromDisk`, TASTE-5) has not run yet — a
-                // remedy, not a dead end, so this uses the same word and the same
-                // one-footnote-naming-the-remedy shape as Volumes' unscanned Usage row.
-                LabeledContent("Reported use", value: TrackCImageInspector.unscannedValue)
-                if !known.isEmpty {
+                LabeledContent("In use", value: "Unavailable")
+                if known.isEmpty {
+                    Text("Container usage is unavailable because Docker did not report it in the image list and the container inventory could not be loaded. Refresh to retry.")
+                        .foregroundStyle(.secondary)
+                } else {
                     containerReferenceRows(known)
                 }
-                Text("Container references come from the Disk scan. Open Disk to compute them.")
-                    .foregroundStyle(.secondary)
 
             case .none:
-                LabeledContent("Reported use", value: "No containers")
+                LabeledContent("In use", value: "No containers")
 
             case .complete(let known):
-                LabeledContent("Reported use", value: containerCountDescription(known.count))
+                LabeledContent("In use", value: containerCountDescription(known.count))
                 containerReferenceRows(known)
 
             case .incomplete(let known, let reported):
-                LabeledContent("Reported use", value: containerCountDescription(reported))
+                LabeledContent("In use", value: containerCountDescription(reported))
                 containerReferenceRows(known)
                 Text("\(reported - known.count) referenced container\(reported - known.count == 1 ? "" : "s") are not present in the current container inventory. Refresh to reconcile the two Docker responses.")
                     .foregroundStyle(.secondary)
 
             case .inconsistent(let known, let reported):
-                LabeledContent("Reported use", value: containerCountDescription(reported))
+                LabeledContent("In use", value: containerCountDescription(reported))
                 containerReferenceRows(known)
                 Text("The current container inventory has \(containerCountDescription(known.count)), but Docker's image inventory reports \(containerCountDescription(reported)). Refresh to reconcile the two Docker responses.")
                     .foregroundStyle(.secondary)
@@ -1493,7 +1487,7 @@ struct ImagesRootView: View {
     }
 
     private var reclaimableDanglingCount: Int {
-        model.images.filter { $0.isDangling && $0.containersUsing <= 0 }.count
+        model.images.filter { $0.isDangling && $0.containersUsing == 0 }.count
     }
 }
 

@@ -31,11 +31,20 @@ final class TrackCResourceListTests: XCTestCase {
             size: size, refCount: refCount)
     }
 
-    private func container(_ name: String, image: String) -> ContainerSummary {
+    private func container(
+        _ name: String,
+        image: String,
+        state: String = "running",
+        status: String = "Up 1 minute",
+        composeProject: String? = nil,
+        composeService: String? = nil,
+        imageID: String? = nil
+    ) -> ContainerSummary {
         ContainerSummary(
             id: "container-\(name)", names: [name], displayName: name, image: image,
-            state: "running", status: "Up 1 minute", composeProject: nil,
-            composeService: nil, ports: [], createdAt: .distantPast)
+            state: state, status: status, composeProject: composeProject,
+            composeService: composeService, ports: [], createdAt: .distantPast,
+            imageID: imageID)
     }
 
     private func network(_ name: String, driver: String = "bridge", containers: Int = 0) -> NetworkSummary {
@@ -134,8 +143,18 @@ final class TrackCResourceListTests: XCTestCase {
         let subject = image(id: "sha256:deadbeef", tags: ["nginx:latest"], used: -1)
 
         XCTAssertEqual(
-            TrackCImageInspector.containerUsage(for: subject, in: []),
+            TrackCImageInspector.containerUsage(for: subject, in: nil),
             .unreported(known: []))
+        let unavailableCell = TrackCImageInspector.usageCellDisplay(for: subject, in: nil)
+        XCTAssertEqual(unavailableCell.text, "—")
+        XCTAssertTrue(unavailableCell.isUnavailable)
+
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: subject, in: []),
+            .none)
+        let zeroCell = TrackCImageInspector.usageCellDisplay(for: subject, in: [])
+        XCTAssertEqual(zeroCell.text, "0")
+        XCTAssertFalse(zeroCell.isUnavailable)
     }
 
     func testInspectorReportsMissingOrInconsistentContainerInventoryTruthfully() {
@@ -158,6 +177,251 @@ final class TrackCResourceListTests: XCTestCase {
                     container("cron", image: "nginx:latest"),
                 ],
                 reported: 2))
+    }
+
+    func testReconcilesZeroOneAndMultipleComposePlusStandaloneContainersWhenImageListOmitsCount() {
+        let nginx = image(id: "sha256:nginx-alpine", tags: ["nginx:alpine"], used: -1)
+        let unrelated = container("db", image: "postgres:16-alpine", imageID: "sha256:postgres")
+        let compose = container(
+            "demo-web-1",
+            image: "nginx:alpine",
+            composeProject: "demo",
+            composeService: "web",
+            imageID: "sha256:nginx-alpine")
+        let standalone = container(
+            "solo-nginx",
+            image: "docker.io/library/nginx:alpine",
+            imageID: "sha256:nginx-alpine")
+
+        let zero = TrackCImageInspector.reconcileUsage(in: [nginx], using: [unrelated])
+        XCTAssertEqual(zero[0].containersUsing, 0)
+        XCTAssertEqual(TrackCImageInspector.usageCellDisplay(for: zero[0], in: [unrelated]).text, "0")
+        XCTAssertEqual(TrackCImageInspector.containerUsage(for: zero[0], in: [unrelated]), .none)
+
+        let one = TrackCImageInspector.reconcileUsage(in: [nginx], using: [standalone, unrelated])
+        XCTAssertEqual(one[0].containersUsing, 1)
+        XCTAssertEqual(TrackCImageInspector.usageCellDisplay(for: one[0], in: [standalone, unrelated]).text, "1")
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: one[0], in: [standalone, unrelated]),
+            .complete([standalone]))
+
+        let multiple = TrackCImageInspector.reconcileUsage(in: [nginx], using: [compose, standalone, unrelated])
+        XCTAssertEqual(multiple[0].containersUsing, 2)
+        XCTAssertEqual(
+            TrackCImageInspector.usageCellDisplay(for: multiple[0], in: [compose, standalone, unrelated]).text,
+            "2")
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: multiple[0], in: [compose, standalone, unrelated]),
+            .complete([compose, standalone]))
+    }
+
+    func testReconcilesStoppedContainersAlongsideRunningAndAlone() {
+        let nginx = image(id: "sha256:nginx-alpine", tags: ["nginx:alpine"], used: -1)
+        let runningCompose = container(
+            "demo-web-1",
+            image: "nginx:alpine",
+            state: "running",
+            status: "Up 2 minutes",
+            composeProject: "demo",
+            composeService: "web",
+            imageID: "sha256:nginx-alpine")
+        let stoppedStandalone = container(
+            "stopped-nginx",
+            image: "nginx:alpine",
+            state: "exited",
+            status: "Exited (0) 1 minute ago",
+            imageID: "sha256:nginx-alpine")
+
+        let mixed = TrackCImageInspector.reconcileUsage(
+            in: [nginx],
+            using: [runningCompose, stoppedStandalone])
+        XCTAssertEqual(mixed[0].containersUsing, 2)
+        XCTAssertEqual(
+            TrackCImageInspector.usageCellDisplay(for: mixed[0], in: [runningCompose, stoppedStandalone]).text,
+            "2")
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: mixed[0], in: [runningCompose, stoppedStandalone]),
+            .complete([runningCompose, stoppedStandalone]))
+
+        let stoppedOnly = TrackCImageInspector.reconcileUsage(
+            in: [nginx],
+            using: [stoppedStandalone])
+        XCTAssertEqual(stoppedOnly[0].containersUsing, 1)
+        XCTAssertEqual(
+            TrackCImageInspector.usageCellDisplay(for: stoppedOnly[0], in: [stoppedStandalone]).text,
+            "1")
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: stoppedOnly[0], in: [stoppedStandalone]),
+            .complete([stoppedStandalone]))
+    }
+
+    func testDiskScanCountIsUsedOnlyWhenContainerInventoryIsUnavailable() {
+        // A `-1` image-list row into which a Disk scan has since merged a count of 2.
+        var scanned = image(id: "sha256:nginx-alpine", tags: ["nginx:alpine"], used: 2)
+        scanned.reportedContainersUsing = -1
+
+        XCTAssertEqual(TrackCImageInspector.usageCellDisplay(for: scanned, in: nil).text, "2")
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: scanned, in: nil),
+            .incomplete(known: [], reported: 2))
+        // A loaded inventory outranks the point-in-time scan.
+        XCTAssertEqual(TrackCImageInspector.usageCellDisplay(for: scanned, in: []).text, "0")
+        XCTAssertEqual(TrackCImageInspector.reconcileUsage(in: [scanned], using: [])[0].containersUsing, 0)
+    }
+
+    func testWireContainerDecodingPreservesImageIDAndMatchesRetaggedImagesByImmutableID() throws {
+        let payload = """
+        {
+          "Id": "container-retagged",
+          "Names": ["/old-web"],
+          "Image": "nginx:alpine",
+          "ImageID": "sha256:old-digest",
+          "State": "running",
+          "Status": "Up 5 minutes"
+        }
+        """
+        let wire = try JSONDecoder().decode(Wire.Container.self, from: Data(payload.utf8))
+        let decoded = ContainerSummary(wire)
+        XCTAssertEqual(decoded.image, "nginx:alpine")
+        XCTAssertEqual(decoded.imageID, "sha256:old-digest")
+
+        let oldDangling = image(id: "sha256:old-digest", tags: ["<none>:<none>"], used: -1)
+        let newTagged = image(id: "sha256:new-digest", tags: ["nginx:alpine"], used: -1)
+        let reconciled = TrackCImageInspector.reconcileUsage(
+            in: [oldDangling, newTagged],
+            using: [decoded])
+
+        XCTAssertEqual(reconciled[0].containersUsing, 1)
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: reconciled[0], in: [decoded]),
+            .complete([decoded]))
+        XCTAssertEqual(reconciled[1].containersUsing, 0)
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: reconciled[1], in: [decoded]),
+            .none)
+    }
+
+    @MainActor
+    func testAppModelReconcilesImageUsageAcrossLifecycleAndRefreshAfterRemoval() async {
+        let nginx = image(id: "sha256:nginx-alpine", tags: ["nginx:alpine"], used: -1)
+        let compose = container(
+            "demo-web-1",
+            image: "nginx:alpine",
+            state: "running",
+            status: "Up 1 minute",
+            composeProject: "demo",
+            composeService: "web",
+            imageID: "sha256:nginx-alpine")
+        let standalone = container(
+            "solo-nginx",
+            image: "nginx:alpine",
+            state: "running",
+            status: "Up 1 minute",
+            imageID: "sha256:nginx-alpine")
+        let stoppedStandalone = container(
+            "solo-nginx",
+            image: "nginx:alpine",
+            state: "exited",
+            status: "Exited (0) 10 seconds ago",
+            imageID: "sha256:nginx-alpine")
+
+        let client = StubImageUsageDockerClient(images: [nginx], containers: [])
+        let model = AppModel(
+            client: client,
+            daemon: ShotDaemonClient(reporting: ShotFixtures.engineRunning))
+        model.engine = ShotFixtures.engineRunning
+
+        // 0 containers: reconciled to 0 (not dash).
+        await model.refreshAll()
+        XCTAssertTrue(model.hasLoadedContainers)
+        XCTAssertEqual(model.images.first?.containersUsing, 0)
+        XCTAssertEqual(
+            TrackCImageInspector.usageCellDisplay(for: model.images[0], in: model.containerInventory).text,
+            "0")
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: model.images[0], in: model.containerInventory),
+            .none)
+
+        // 1 standalone container.
+        client.setState(images: [nginx], containers: [standalone])
+        await model.refreshAll()
+        XCTAssertEqual(model.images[0].containersUsing, 1)
+        XCTAssertEqual(
+            TrackCImageInspector.usageCellDisplay(for: model.images[0], in: model.containerInventory).text,
+            "1")
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: model.images[0], in: model.containerInventory),
+            .complete([standalone]))
+
+        // Multiple: 1 Compose + 1 standalone container.
+        client.setState(images: [nginx], containers: [compose, standalone])
+        await model.refreshAll()
+        XCTAssertEqual(model.images[0].containersUsing, 2)
+        XCTAssertEqual(
+            TrackCImageInspector.usageCellDisplay(for: model.images[0], in: model.containerInventory).text,
+            "2")
+        let multipleUsage = TrackCImageInspector.containerUsage(
+            for: model.images[0],
+            in: model.containerInventory)
+        if case .complete(let listed) = multipleUsage {
+            XCTAssertEqual(Set(listed.map(\.id)), Set([compose.id, standalone.id]))
+        } else {
+            XCTFail("Expected .complete with both Compose and standalone containers, got \(multipleUsage)")
+        }
+
+        // Running + stopped, then stopped only.
+        client.setState(images: [nginx], containers: [compose, stoppedStandalone])
+        await model.refreshAll()
+        XCTAssertEqual(model.images[0].containersUsing, 2)
+
+        client.setState(images: [nginx], containers: [stoppedStandalone])
+        await model.refreshAll()
+        XCTAssertEqual(model.images[0].containersUsing, 1)
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: model.images[0], in: model.containerInventory),
+            .complete([stoppedStandalone]))
+
+        // Optimistic removal drops count immediately, then refresh after removal settles to 1 and 0.
+        client.setState(images: [nginx], containers: [compose, standalone])
+        await model.refreshAll()
+        XCTAssertEqual(model.images[0].containersUsing, 2)
+
+        client.setState(images: [nginx], containers: [compose])
+        await model.containerAction(.remove, id: standalone.id)
+        XCTAssertEqual(model.images[0].containersUsing, 1)
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: model.images[0], in: model.containerInventory),
+            .complete([compose]))
+
+        await model.refreshAll()
+        XCTAssertEqual(model.images[0].containersUsing, 1)
+
+        client.setState(images: [nginx], containers: [])
+        await model.refreshAll()
+        XCTAssertEqual(model.images[0].containersUsing, 0)
+        XCTAssertEqual(
+            TrackCImageInspector.usageCellDisplay(for: model.images[0], in: model.containerInventory).text,
+            "0")
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: model.images[0], in: model.containerInventory),
+            .none)
+
+        // When container inventory fails to load and /images/json omits count, show unavailable ("—"), not 0.
+        client.setState(
+            images: [nginx],
+            containers: [],
+            containersError: DockerClientError.http(status: 500, message: "containers unavailable"))
+        await model.refreshAll()
+        XCTAssertFalse(model.hasLoadedContainers)
+        XCTAssertEqual(model.images[0].containersUsing, -1)
+        let unavailable = TrackCImageInspector.usageCellDisplay(
+            for: model.images[0],
+            in: model.containerInventory)
+        XCTAssertEqual(unavailable.text, "—")
+        XCTAssertTrue(unavailable.isUnavailable)
+        XCTAssertEqual(
+            TrackCImageInspector.containerUsage(for: model.images[0], in: model.containerInventory),
+            .unreported(known: []))
     }
 
     // MARK: - Image sorting
@@ -756,4 +1020,52 @@ final class TrackCResourceListTests: XCTestCase {
         XCTAssertEqual(inspection.members[1].macAddress, "02:42:ac:1c:00:03")
         XCTAssertEqual(inspection.members[1].ipv6Address, "fd00::3/64")
     }
+}
+
+private final class StubImageUsageDockerClient: DockerClient, @unchecked Sendable {
+
+    private let lock = NSLock()
+    private var stubbedImages: [ImageSummary]
+    private var stubbedContainers: [ContainerSummary]
+    private var containersError: Error?
+
+    init(images: [ImageSummary], containers: [ContainerSummary]) {
+        self.stubbedImages = images
+        self.stubbedContainers = containers
+        super.init(socketPath: "/dev/null/test-image-usage.sock")
+    }
+
+    func setState(
+        images: [ImageSummary],
+        containers: [ContainerSummary],
+        containersError: Error? = nil
+    ) {
+        lock.lock()
+        stubbedImages = images
+        stubbedContainers = containers
+        self.containersError = containersError
+        lock.unlock()
+    }
+
+    override func listContainers(all: Bool = true) async throws -> [ContainerSummary] {
+        lock.lock()
+        let error = containersError
+        let containers = stubbedContainers
+        lock.unlock()
+        if let error { throw error }
+        return all ? containers : containers.filter(\.isRunning)
+    }
+
+    override func listImages() async throws -> [ImageSummary] {
+        lock.lock()
+        let images = stubbedImages
+        lock.unlock()
+        return images
+    }
+
+    override func listVolumes() async throws -> [VolumeSummary] { [] }
+    override func listNetworks() async throws -> [NetworkSummary] { [] }
+    override func inspectContainer(id: String) async throws -> String { "{}" }
+    override func removeContainer(id: String) async throws {}
+    override func events() -> AsyncThrowingStream<DockerEvent, Error> { AsyncThrowingStream { _ in } }
 }
