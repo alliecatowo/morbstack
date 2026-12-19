@@ -508,13 +508,6 @@ struct VolumesRootView: View {
                     openDirectory: { path in loadVolumeContents(operationID: operation.id, path: path) },
                     close: { volumeContentBrowser = nil })
             }
-            // A volume removed elsewhere drops the selection. Results for it are
-            // discarded, so close the sheet instead of leaving it loading forever.
-            .onChange(of: selectedVolume?.name) { _, name in
-                if let browser = volumeContentBrowser, browser.volumeName != name {
-                    volumeContentBrowser = nil
-                }
-            }
     }
 
     private var volumeArchiveExportSheetContent: some View {
@@ -1164,10 +1157,14 @@ struct VolumesRootView: View {
     @MainActor
     private func loadVolumeContents(operationID: UUID, path: String) {
         guard var operation = volumeContentBrowser,
-              operation.id == operationID,
-              operation.volumeName == selectedVolume?.name,
-              operation.volumeName == model.volumes.first(where: { $0.id == selection })?.name
+              operation.id == operationID
         else { return }
+        // A volume removed elsewhere leaves nothing to show, so close the sheet
+        // rather than leave it loading or ignoring Retry.
+        guard operation.volumeName == selectedVolume?.name else {
+            volumeContentBrowser = nil
+            return
+        }
 
         let requestID = UUID()
         operation.activeRequestID = requestID
@@ -1188,9 +1185,11 @@ struct VolumesRootView: View {
                 }
             }.value
 
-            guard var current = volumeContentBrowser,
-                  current.accepts(requestID: requestID, selectedVolumeName: selectedVolume?.name)
-            else { return }
+            guard var current = volumeContentBrowser, current.activeRequestID == requestID else { return }
+            guard current.accepts(requestID: requestID, selectedVolumeName: selectedVolume?.name) else {
+                volumeContentBrowser = nil
+                return
+            }
             switch result {
             case .success(let listing): current.listing = listing
             case .failure(let error): current.errorMessage = MorbErrorMessage.text(for: error)

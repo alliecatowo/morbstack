@@ -26,7 +26,10 @@ expect_status 64 nonsense true
 expect_status 124 1 bash -c "sleep 60 & echo \$! >'$scratch/pid'; wait"
 grep -q "exceeded its 1s budget" "$scratch/out" || fail "no budget message"
 grep -q "sleep 60" "$scratch/out" || fail "stalled process not listed"
-if kill -0 "$(cat "$scratch/pid")" 2>/dev/null; then
+# An unreaped zombie counts as dead; the kill may take a moment to land.
+sleep 1
+state=$(ps -o stat= -p "$(cat "$scratch/pid")" 2>/dev/null || true)
+if [ -n "$state" ] && [ "${state#Z}" = "$state" ]; then
 	fail "grandchild survived the timeout"
 fi
 

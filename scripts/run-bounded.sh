@@ -26,13 +26,22 @@ tree() {
 	echo "$1"
 }
 
+# Freezes each process before listing its children, so nothing can be spawned
+# behind the walk and no PID can be reused before the kill. A process group is
+# not enough: SwiftPM starts the test runner in its own.
+freeze() {
+	local pid
+	kill -STOP "$1" 2>/dev/null || return 0
+	for pid in $(ps -A -o pid=,ppid= | awk -v parent="$1" '$2 == parent { print $1 }'); do
+		freeze "$pid"
+	done
+	echo "$1"
+}
+
 stop() {
 	local pids
-	pids=$(tree "$child")
+	pids=$(freeze "$child")
 	# shellcheck disable=SC2086 # one argument per PID is intended
-	kill -TERM $pids 2>/dev/null || true
-	sleep 2
-	# shellcheck disable=SC2086
 	kill -KILL $pids 2>/dev/null || true
 }
 
